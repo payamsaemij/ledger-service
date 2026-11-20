@@ -1,0 +1,17 @@
+services:
+  app:
+    build: .
+    image: ledger-service:latest
+    container_name: ledger-service-app
+    restart: unless-stopped
+    # ADR-018 (platform deployment decision): run on the host network so the
+    # service reaches banking-infra's loopback-published PostgreSQL and Kafka,
+    # exactly like every service in banking-infra/compose.stack.yaml.
+    network_mode: host
+    env_file: .env
+    environment:
+      APP_PORT: "8004"
+    command:
+      ["python", "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8004"]
+    # Database is NOT defined here on purpose:
+    # PostgreSQL is provided by the banking-infra repository (ledger_db).

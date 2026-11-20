@@ -1,0 +1,31 @@
+[project]
+name = "ledger-service"
+version = "0.1.0"
+description = "Ledger Service is the authoritative financial record of the banking system: double-entry journal, ledger accounts, authoritative balances, idempotent financial operations, reversals and reconciliation."
+requires-python = ">=3.14"
+dependencies = [
+    "fastapi>=0.162.2",
+    "uvicorn[standard]>=0.54.0",
+    "sqlalchemy>=2.1.8",
+    "psycopg[binary]>=3.3.8",
+    "alembic>=1.20.1",
+    "pydantic-settings>=2.16.2",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.0",
+    "pytest>=9.2.0",
+    "pytest-cov>=6.1.1",
+    "ruff>=0.17.4",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
+ignore = ["B008", "UP042"]
