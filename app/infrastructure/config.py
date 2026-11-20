@@ -1,0 +1,65 @@
+from typing import Literal
+
+from pydantic import field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+SERVICE_TOKEN_MIN_LENGTH = 32
+SERVICE_TOKEN_BLACKLIST = frozenset(
+    {
+        "changeme-use-a-long-random-service-token",
+        "changeme",
+        "secret",
+        "your-256-bit-secret",
+    }
+)
+
+
+class Settings(BaseSettings):
+    """Runtime configuration. Env var names are uppercase."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    # --- Application metadata ---
+    app_name: str = "ledger-service"
+    app_version: str = "0.1.0"
+    environment: Literal["development", "production"] = "development"
+    debug: bool = False
+    app_host: str = "0.0.0.0"
+    app_port: int = 8000
+
+    # --- Database (ledger_db is provisioned by banking-infra) ---
+    ledger_db_host: str = "127.0.0.1"
+    ledger_db_port: int = 5432
+    ledger_db_name: str = "ledger_db"
+    ledger_db_user: str = "ledger_user"
+    ledger_db_password: str
+
+    # --- Service-to-service authentication (v1 shared token) ---
+    # Presented by internal callers (Transfer) as the X-Service-Token
+    # header; must match Transfer's LEDGER_SERVICE_TOKEN.
+    service_token: str
+
+    @field_validator("service_token")
+    @classmethod
+    def _service_token_strong_enough(cls, value: str) -> str:
+        if len(value) < SERVICE_TOKEN_MIN_LENGTH:
+            raise ValueError(
+                f"service_token must be at least {SERVICE_TOKEN_MIN_LENGTH}"
+                " characters long"
+            )
+        if value.lower() in SERVICE_TOKEN_BLACKLIST:
+            raise ValueError(
+                "service_token is a publicly known example value; set a real secret"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _reject_debug_in_production(self) -> Settings:
+        if self.environment == "production" and self.debug:
+            raise ValueError("debug=True is rejected in production mode")
+        return self
