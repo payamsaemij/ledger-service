@@ -1,23 +1,19 @@
 """Shared fixtures. API tests need the real ledger_db (the app lifespan
 connects on startup); they skip cleanly when the database is unreachable,
-mirroring the platform's "skip without live infra" convention."""
+mirroring the platform's "skip without live infra" convention.
 
-import os
+Settings come from the developer's .env (or CI-injected env vars) — this
+conftest deliberately does NOT set env-var fallbacks: a pydantic-settings
+env var always overrides .env, so a dummy here would poison every test.
+"""
 
 import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
 
-# Test defaults for required Settings BEFORE any app import.
-os.environ.setdefault("LEDGER_DB_PASSWORD", "ledger-test-password")
-os.environ.setdefault(
-    "SERVICE_TOKEN", "unit-test-service-token-0123456789abcdef"
-)
-
-from fastapi.testclient import TestClient  # noqa: E402
-from sqlalchemy import create_engine, text  # noqa: E402
-
-from app.infrastructure.config import Settings  # noqa: E402
-from app.infrastructure.db.engine import build_db_url  # noqa: E402
-from app.main import create_app  # noqa: E402
+from app.infrastructure.config import Settings
+from app.infrastructure.db.engine import build_db_url
+from app.main import create_app
 
 
 @pytest.fixture(scope="session")
