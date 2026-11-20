@@ -10,7 +10,6 @@ dependencies = [
     "psycopg[binary]>=3.3.8",
     "alembic>=1.20.1",
     "pydantic-settings>=2.16.2",
-    "httpx2>=2.16.2",
 ]
 
 [dependency-groups]
