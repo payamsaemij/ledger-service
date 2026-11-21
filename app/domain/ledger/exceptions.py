@@ -39,3 +39,22 @@ class MixedCurrencyJournalError(JournalError):
             f"{sorted(c.value for c in currencies)}"
         )
         self.currencies = currencies
+
+
+class ChartError(JournalError):
+    """Base class of chart-construction violations."""
+
+
+class ChartCycleError(ChartError):
+    def __init__(self, code: str) -> None:
+        super().__init__(f"chart hierarchy contains a cycle through {code!r}")
+
+
+class UnknownChartAccountError(ChartError):
+    def __init__(self, code: str) -> None:
+        super().__init__(f"unknown chart account {code!r}")
+
+
+class InactiveChartAccountError(ChartError):
+    def __init__(self, code: str) -> None:
+        super().__init__(f"chart account {code!r} is retired; postings are not allowed")
