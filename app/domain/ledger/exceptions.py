@@ -58,3 +58,42 @@ class UnknownChartAccountError(ChartError):
 class InactiveChartAccountError(ChartError):
     def __init__(self, code: str) -> None:
         super().__init__(f"chart account {code!r} is retired; postings are not allowed")
+
+
+class AccountError(JournalError):
+    """Base class of ledger-account rule violations."""
+
+
+class AccountCurrencyMismatchError(AccountError):
+    def __init__(self, reference: str) -> None:
+        super().__init__(f"account {reference!r} holds a single currency per v1")
+
+
+class InactiveAccountError(AccountError):
+    def __init__(self, reference: str, status: str) -> None:
+        super().__init__(
+            f"account {reference!r} is {status}; only ACTIVE accounts accept postings"
+        )
+
+
+class FloorBreachError(AccountError):
+    def __init__(self, reference: str, resulting_balance: int, floor: int) -> None:
+        super().__init__(
+            f"debit would take account {reference!r} to {resulting_balance},"
+            f" below its floor of {floor}"
+        )
+        self.resulting_balance = resulting_balance
+        self.floor = floor
+
+
+class InvalidAccountTransitionError(AccountError):
+    def __init__(self, from_status: str, to_status: str) -> None:
+        super().__init__(f"cannot transition account {from_status} -> {to_status}")
+
+
+class NonZeroBalanceCloseError(AccountError):
+    def __init__(self, reference: str, balance: int) -> None:
+        super().__init__(
+            f"account {reference!r} cannot close with balance {balance};"
+            " move the funds first"
+        )
