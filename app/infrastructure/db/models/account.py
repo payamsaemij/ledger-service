@@ -1,0 +1,63 @@
+"""ORM model of the ledger account — the row behind the balance projection."""
+
+import uuid
+from datetime import datetime
+
+from sqlalchemy import (
+    CHAR,
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    Integer,
+    String,
+    Uuid,
+    func,
+    text,
+)
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.infrastructure.db.models.base import Base
+
+ACCOUNT_STATUS_VALUES = "'ACTIVE', 'SUSPENDED', 'CLOSED'"
+
+
+class LedgerAccountModel(Base):
+    """One financial account: its control link, its guarded balance, its state.
+
+    ``balance`` is a PROJECTION kept in the same transaction as the journal
+    posting that moved it. The optimistic ``version`` column turns every
+    projection update into a compare-and-swap: SQLAlchemy adds
+    ``WHERE version = <seen>`` to the UPDATE and raises StaleDataError when
+    another transaction changed the row first.
+    """
+
+    __tablename__ = "ledger_accounts"
+    __table_args__ = (
+        CheckConstraint("normal_balance IN ('DEBIT', 'CREDIT')", name="normal_balance_values"),
+        CheckConstraint(f"status IN ({ACCOUNT_STATUS_VALUES})", name="status_values"),
+        CheckConstraint("min_balance >= 0", name="min_balance_non_negative"),
+        CheckConstraint("balance >= min_balance", name="balance_above_floor"),
+    )
+
+    reference: Mapped[str] = mapped_column(String(64), primary_key=True)
+    control_code: Mapped[str] = mapped_column(String(4))
+    normal_balance: Mapped[str] = mapped_column(String(6))
+    currency: Mapped[str] = mapped_column(CHAR(3), server_default="IRR")
+    balance: Mapped[int] = mapped_column(BigInteger)
+    min_balance: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    # Longest status value is "SUSPENDED" (9 characters).
+    status: Mapped[str] = mapped_column(String(16))
+    # Cross-service reference (the Account Service bank-account id): a UUID
+    # column, deliberately NO foreign key.
+    bank_account_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    # Optimistic locking of the balance projection. The domain does not own
+    # the counter, so the mapper's own incrementing generator is used.
+    version: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    __mapper_args__ = {"version_id_col": version}
