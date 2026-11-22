@@ -34,6 +34,18 @@ curl -s http://127.0.0.1:8004/health/ready
 - `GET /health/live` — liveness (process only)
 - `GET /health/ready` — readiness (database reachable)
 
+## Tests
+
+```bash
+uv run pytest                 # everything: unit, API and integration
+uv run pytest tests/unit      # pure unit tests, no infrastructure needed
+```
+
+The API and integration suites need the PostgreSQL provided by
+`banking-infra`. The integration suite creates its own scratch database
+(`ledger_db_test`, override with `LEDGER_TEST_DB`), migrates it and drops
+it again when the run finishes; the real `ledger_db` is never touched.
+
 ## Migrations
 
 ```bash

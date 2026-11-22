@@ -11,7 +11,10 @@ _VALID = {
 }
 
 
-def test_accepts_valid_settings() -> None:
+def test_accepts_valid_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Another suite's conftest may point the environment at its scratch
+    # database; the defaults under test must not depend on that.
+    monkeypatch.delenv("LEDGER_DB_NAME", raising=False)
     settings = Settings(**_VALID)
     assert settings.ledger_db_name == "ledger_db"
     assert settings.debug is False  # safe default (audit finding C1 lesson)
