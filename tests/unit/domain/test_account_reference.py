@@ -29,3 +29,7 @@ def test_accepts_and_classifies_pseudo_accounts() -> None:
 def test_rejects_malformed_references(bad: str) -> None:
     with pytest.raises(ValueError, match="invalid account reference"):
         AccountReference(bad)
+
+
+def test_cash_is_one_of_the_ledger_own_accounts() -> None:
+    assert AccountReference.cash().is_pseudo()

@@ -3,6 +3,7 @@
 import pytest
 
 from app.domain.ledger import (
+    CASH_CONTROL,
     CUSTOMER_DEPOSITS_CONTROL,
     EXTERNAL_RAIL_CONTROL,
     FEE_INCOME_CONTROL,
@@ -42,6 +43,10 @@ def test_control_for_pseudo_accounts() -> None:
     chart = default_chart()
     assert chart.control_for(AccountReference.fee_income()).code == FEE_INCOME_CONTROL
     assert chart.control_for(AccountReference.external_settlement()).code == EXTERNAL_RAIL_CONTROL
+    cash = chart.control_for(AccountReference.cash())
+    assert cash.code == CASH_CONTROL
+    # The bank's own cash is an asset: it grows by debit.
+    assert cash.classification.normal_balance.value == "DEBIT"
 
 
 def test_duplicate_codes_rejected() -> None:

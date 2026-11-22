@@ -6,17 +6,25 @@ applied together at commit, rollback discarding exactly the staged
 writes, and operation-id uniqueness enforced at commit.
 """
 
+from collections import defaultdict
 from collections.abc import Callable, Collection
+from dataclasses import dataclass
 from uuid import UUID
 
 from app.application.ledger.ports import OperationAlreadyRecordedError
+from app.application.ledger.post_journal import PostJournalHandler
 from app.domain.ledger import (
     AccountReference,
     JournalEntry,
+    JournalLine,
     LedgerAccount,
     OperationId,
     PostingOperation,
+    default_chart,
+    net_movement,
 )
+from tests.support.ledger import ALICE, BOB, CASH, FEE, RAIL
+from tests.support.world import fund
 
 
 class InMemoryStore:
@@ -48,6 +56,9 @@ class InMemoryUnitOfWork:
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self.rollback()
+
+    def flush(self) -> None:
+        """Nothing to send: writes only become visible once committed."""
 
     def commit(self) -> None:
         if self._store.before_commit is not None:
@@ -97,6 +108,18 @@ class _Accounts:
     def save(self, account: LedgerAccount) -> None:
         self.add(account)
 
+    def journal_balances(self) -> dict[AccountReference, int]:
+        # The reference definition in Python: the domain's own rule applied
+        # to every line the journal holds for each account.
+        lines_of: dict[AccountReference, list[JournalLine]] = defaultdict(list)
+        for entry in self._store.entries.values():
+            for line in entry.lines:
+                lines_of[line.account].append(line)
+        return {
+            reference: net_movement(account.normal_balance, lines_of.get(reference, ()))
+            for reference, account in self._store.accounts.items()
+        }
+
 
 class _Journal:
     def __init__(self, store: InMemoryStore, stage: Callable[..., None]) -> None:
@@ -129,3 +152,32 @@ class _Operations:
             lambda: self._store.operations.__setitem__(operation.operation_id, operation),
             operation,
         )
+
+
+@dataclass
+class World:
+    """A provisioned, funded in-memory world for use-case tests."""
+
+    store: InMemoryStore
+    handler: PostJournalHandler
+    #: Journal entries the funding of this world wrote.
+    funding_entries: int
+
+    def posted(self) -> int:
+        """Journal entries written by the test's own postings."""
+        return len(self.store.entries) - self.funding_entries
+
+
+def funded_world(balances: dict[AccountReference, int]) -> World:
+    """The standard cast of accounts (plus the funded ones), opened at zero
+    and funded through the journal."""
+    chart = default_chart()
+    store = InMemoryStore()
+    for reference in (ALICE, BOB, FEE, RAIL, CASH, *balances):
+        store.accounts[reference] = LedgerAccount.provision(reference, chart)
+
+    def make_handler() -> PostJournalHandler:
+        return PostJournalHandler(InMemoryUnitOfWork(store))
+
+    funding = fund(make_handler, balances)
+    return World(store=store, handler=make_handler(), funding_entries=funding)

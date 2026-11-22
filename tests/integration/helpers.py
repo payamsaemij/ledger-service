@@ -1,57 +1,46 @@
-"""Shared rows and readers for the ledger integration suite."""
+"""Provisioning and readers for the ledger integration suite."""
 
 from collections.abc import Callable
-from uuid import uuid4
+from dataclasses import dataclass
 
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from app.application.ledger.ports import UnitOfWork
-from app.domain.ledger import (
-    AccountReference,
-    Currency,
-    Direction,
-    JournalLine,
-    LedgerAccount,
-    Money,
-    OperationId,
-    default_chart,
-)
+from app.application.ledger.post_journal import PostJournalHandler
+from app.domain.ledger import AccountReference, LedgerAccount, default_chart
+from tests.support.ledger import ALICE, BOB, CASH, FEE, RAIL, irr, line, operation, transfer_lines
+from tests.support.world import fund
 
-ALICE = AccountReference("901019700101123456")
-BOB = AccountReference("902019850522678907")
-FEE = AccountReference.fee_income()
-RAIL = AccountReference.external_settlement()
+__all__ = [
+    "ALICE",
+    "BOB",
+    "CASH",
+    "FEE",
+    "FundedWorld",
+    "RAIL",
+    "WORLD",
+    "balance",
+    "count",
+    "irr",
+    "line",
+    "open_world",
+    "operation",
+    "provision",
+    "transfer_lines",
+    "unfunded",
+]
 
-
-def irr(amount: int) -> Money:
-    return Money(amount, Currency.IRR)
-
-
-def line(account: AccountReference, direction: Direction, amount: int) -> JournalLine:
-    return JournalLine(account, direction, irr(amount))
-
-
-def operation() -> OperationId:
-    return OperationId(f"{uuid4()}:execute")
-
-
-def transfer_lines(*, amount: int = 100, fee: int = 25) -> tuple[JournalLine, ...]:
-    """Alice sends ``amount`` to Bob in-bank and pays ``fee`` for it."""
-    return (
-        line(ALICE, Direction.DEBIT, amount + fee),
-        line(BOB, Direction.CREDIT, amount),
-        line(FEE, Direction.CREDIT, fee),
-    )
+#: Opening balances of the world every posting test starts from.
+WORLD = {ALICE: 1_000, BOB: 0, FEE: 0}
 
 
-def accounts(balances: dict[AccountReference, int]) -> tuple[LedgerAccount, ...]:
-    """Provision ACTIVE accounts with the given opening balances."""
-    chart = default_chart()
-    return tuple(
-        LedgerAccount.provision(reference, chart, irr(balance), bank_account_id=uuid4())
-        for reference, balance in balances.items()
-    )
+@dataclass(frozen=True)
+class FundedWorld:
+    """What funding a world wrote to the journal; the tests' own postings come on top."""
+
+    entries: int
+    lines: int
 
 
 def provision(uow_factory: Callable[[], UnitOfWork], *rows: LedgerAccount) -> None:
@@ -60,6 +49,28 @@ def provision(uow_factory: Callable[[], UnitOfWork], *rows: LedgerAccount) -> No
         for account in rows:
             uow.accounts.add(account)
         uow.commit()
+
+
+def unfunded(*references: AccountReference) -> tuple[LedgerAccount, ...]:
+    """Fresh accounts, still at the zero every account opens with."""
+    return tuple(LedgerAccount.provision(reference, default_chart()) for reference in references)
+
+
+def open_world(
+    uow_factory: Callable[[], UnitOfWork], balances: dict[AccountReference, int] | None = None
+) -> FundedWorld:
+    """Provision the world's accounts and fund them through the journal.
+
+    Accounts open at zero in this ledger, so the money arrives the only way
+    it can in production: one balanced entry (debit the bank's cash, credit
+    each funded account).
+    """
+    balances = WORLD if balances is None else balances
+    # The standard cast of accounts, plus whatever the test asked for beyond it.
+    cast = {*balances, ALICE, BOB, FEE, RAIL, CASH}
+    provision(uow_factory, *unfunded(*sorted(cast, key=str)))
+    entries = fund(lambda: PostJournalHandler(uow_factory()), balances)
+    return FundedWorld(entries=entries, lines=entries * (1 + sum(1 for amount in balances.values() if amount)))
 
 
 def balance(engine: Engine, reference: AccountReference) -> int:

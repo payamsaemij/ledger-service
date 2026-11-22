@@ -39,8 +39,14 @@ class AccountReference:
         """Where external (rail) legs park until settlement."""
         return cls("EXTERNAL-SETTLEMENT")
 
+    @classmethod
+    def cash(cls) -> Self:
+        """The bank's own cash: the asset side of deposits and withdrawals."""
+        return cls("CASH")
+
     def is_pseudo(self) -> bool:
-        return self.value in ("FEE-INCOME", "EXTERNAL-SETTLEMENT")
+        """Not an in-bank account number: one of the ledger's own accounts."""
+        return self.value in ("FEE-INCOME", "EXTERNAL-SETTLEMENT", "CASH")
 
     def __str__(self) -> str:
         return self.value

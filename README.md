@@ -34,6 +34,16 @@ curl -s http://127.0.0.1:8004/health/ready
 - `GET /health/live` — liveness (process only)
 - `GET /health/ready` — readiness (database reachable)
 
+## Design notes
+
+- Money reaches an account only through a journal entry: every account
+  opens at zero, and `ledger_accounts.balance` is a projection of the
+  account's journal lines.
+- A posting locks its accounts (in a fixed order), then writes the journal,
+  the balances and the operation record in one transaction.
+- `RebuildBalancesHandler` reports, and repairs, a balance projection that
+  drifted from the journal. It never changes the journal itself.
+
 ## Tests
 
 ```bash

@@ -40,7 +40,11 @@ def _line(account: AccountReference, direction: Direction, amount: int) -> Journ
 
 
 def _account(reference: AccountReference, balance: int) -> LedgerAccount:
-    return LedgerAccount.provision(reference, default_chart(), _irr(balance))
+    """Provisioned at zero, then funded by a journal line on its normal side."""
+    account = LedgerAccount.provision(reference, default_chart())
+    if balance == 0:
+        return account
+    return account.apply_lines((_line(reference, account.normal_balance, balance),))
 
 
 def _entry(*lines: JournalLine) -> JournalEntry:

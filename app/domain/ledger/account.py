@@ -1,25 +1,32 @@
 """LedgerAccount — the dynamic financial account aggregate.
 
 One row per financial identity the ledger moves money for: customer
-deposit subledger accounts (in-bank numbers) and the pseudo accounts.
-Provisioned from Account Service lifecycle events (Issue 12); its status
-only ever REACTS to that lifecycle — the ledger never invents account
-fate on its own.
+deposit subledger accounts (in-bank numbers) and the ledger's own
+accounts (cash, fee income, external settlements in transit). Provisioned
+from Account Service lifecycle events (Issue 12); its status only ever
+REACTS to that lifecycle — the ledger never invents account fate on its
+own.
 
 How a journal line moves a balance (the rule that matters most here):
 ``balance`` is the account's OWN quantity — what the customer owns, what
-is owed to the rail, how much fee income was earned. A line's effect
+is owed to the rail, how much cash the bank holds. A line's effect
 follows the account's NORMAL BALANCE, inherited from its control account
 in the chart: a line on the normal side increases the balance, a line on
 the opposite side decreases it. That is why one DEBIT lowers a customer
-deposit (credit-normal) while it would raise a loan receivable
-(debit-normal). "Debit means money out" is false.
+deposit (credit-normal) while it raises the bank's cash (debit-normal).
+"Debit means money out" is false.
+
+The balance is a PROJECTION of the journal, never a second source of
+truth: an account always opens at zero, money can only arrive through a
+journal entry, and every balance is therefore the net of the account's
+lines — rebuildable at any time (Issue 8).
 
 v1 policies (documented deliberately):
 - balances never go negative: min_balance >= 0 and decreases are
   floor-guarded. Overdraft accounts need a signed-money model — deferred.
 - balances change ONLY through journal postings (``apply_lines``, driven
-  by the posting use case under row locks); never directly.
+  by the posting use case under row locks) or a rebuild from the journal
+  (``reproject``); never directly.
 - only ACTIVE accounts accept lines; closing requires a zero balance —
   money must never strand in a closed account.
 """
@@ -44,6 +51,7 @@ from app.domain.ledger.exceptions import (
 )
 from app.domain.ledger.journal import JournalLine
 from app.domain.ledger.money import Money
+from app.domain.ledger.projection import net_movement
 
 
 class LedgerAccountStatus(str, Enum):
@@ -93,15 +101,17 @@ class LedgerAccount:
         cls,
         reference: AccountReference,
         chart: ChartOfAccounts,
-        opening_balance: Money,
+        currency: Currency = Currency.IRR,
         *,
         min_balance: Money | None = None,
         bank_account_id: UUID | None = None,
     ) -> Self:
-        """Provision an ACTIVE account (birth-active, v1).
+        """Provision an ACTIVE account that opens at ZERO.
 
-        The control account and the normal balance come from the chart in
-        the same step, so an account can never carry a normal balance that
+        Money reaches an account only through a journal entry, which is
+        what keeps every balance rebuildable from the journal. The control
+        account and the normal balance come from the chart in the same
+        step, so an account can never carry a normal balance that
         contradicts its control account.
         """
         control = chart.control_for(reference)
@@ -109,9 +119,9 @@ class LedgerAccount:
             reference=reference,
             control_code=control.code,
             normal_balance=control.classification.normal_balance,
-            currency=opening_balance.currency,
-            balance=opening_balance,
-            min_balance=min_balance or Money.zero(opening_balance.currency),
+            currency=currency,
+            balance=Money.zero(currency),
+            min_balance=min_balance or Money.zero(currency),
             bank_account_id=bank_account_id,
         )
 
@@ -132,25 +142,37 @@ class LedgerAccount:
         """
         if self.status is not LedgerAccountStatus.ACTIVE:
             raise InactiveAccountError(str(self.reference), self.status.value)
-        net = 0
-        for line in lines:
-            if line.account != self.reference:
-                raise AccountError(
-                    f"line belongs to account {str(line.account)!r},"
-                    f" not {str(self.reference)!r}"
-                )
-            if line.amount.currency is not self.currency:
-                raise AccountCurrencyMismatchError(str(self.reference))
-            if line.direction is self.normal_balance:
-                net += line.amount.amount
-            else:
-                net -= line.amount.amount
+        own_lines = tuple(self._require_own(line) for line in lines)
+        net = net_movement(self.normal_balance, own_lines)
         if net == 0:
             return self
         resulting = self.balance.amount + net
         if resulting < self.min_balance.amount:
             raise FloorBreachError(str(self.reference), resulting, self.min_balance.amount)
         return replace(self, balance=Money(resulting, self.currency))
+
+    def reproject(self, balance: Money) -> Self:
+        """Set the balance to what the journal says it must be (rebuild only).
+
+        Called by the rebuild use case with the net of the account's lines.
+        The same floor applies as to a posting: a journal that adds up to
+        an impossible balance is reported, never silently projected.
+        """
+        if balance.currency is not self.currency:
+            raise AccountCurrencyMismatchError(str(self.reference))
+        if balance.amount < self.min_balance.amount:
+            raise FloorBreachError(str(self.reference), balance.amount, self.min_balance.amount)
+        return replace(self, balance=balance)
+
+    def _require_own(self, line: JournalLine) -> JournalLine:
+        if line.account != self.reference:
+            raise AccountError(
+                f"line belongs to account {str(line.account)!r},"
+                f" not {str(self.reference)!r}"
+            )
+        if line.amount.currency is not self.currency:
+            raise AccountCurrencyMismatchError(str(self.reference))
+        return line
 
     # -- reactive lifecycle (Account Service events drive these) ------------
 

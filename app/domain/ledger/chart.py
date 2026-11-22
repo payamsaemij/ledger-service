@@ -15,9 +15,10 @@ from app.domain.ledger.exceptions import (
 _CODE_PATTERN = re.compile(r"^[1-5]\d{3}$")
 
 #: Control codes that dynamic (subledger/pseudo) references map onto.
+CASH_CONTROL = "1100"
 CUSTOMER_DEPOSITS_CONTROL = "2100"
-FEE_INCOME_CONTROL = "4100"
 EXTERNAL_RAIL_CONTROL = "2300"
+FEE_INCOME_CONTROL = "4100"
 
 
 
@@ -124,6 +125,8 @@ class ChartOfAccounts:
         if reference.is_pseudo():
             if reference == AccountReference.fee_income():
                 return self.require_active(FEE_INCOME_CONTROL)
+            if reference == AccountReference.cash():
+                return self.require_active(CASH_CONTROL)
             return self.require_active(EXTERNAL_RAIL_CONTROL)
         return self.require_active(CUSTOMER_DEPOSITS_CONTROL)
 
