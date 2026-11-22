@@ -24,10 +24,12 @@ def test_default_chart_builds_and_looks_up() -> None:
     assert chart.get("9999") is None
 
 
-def test_deposits_control_is_credit_normal_and_rail_is_debit_normal() -> None:
+def test_deposits_and_settlements_are_credit_normal() -> None:
+    # Both are obligations: deposits are owed to customers; external
+    # settlements in transit are owed to the rail until they settle.
     chart = default_chart()
     assert chart.require(CUSTOMER_DEPOSITS_CONTROL).classification.normal_balance.value == "CREDIT"
-    assert chart.require(EXTERNAL_RAIL_CONTROL).classification.normal_balance.value == "DEBIT"
+    assert chart.require(EXTERNAL_RAIL_CONTROL).classification.normal_balance.value == "CREDIT"
 
 
 def test_control_for_customer_deposit_subledger() -> None:

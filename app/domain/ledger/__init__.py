@@ -1,5 +1,5 @@
 """The ledger bounded context: value objects, the journal and account
-aggregates, the chart of accounts and their rules.
+aggregates, the chart of accounts, the posting rules and their errors.
 
 Zero imports from outside the standard library: the domain stays pure so
 its rules stay testable without FastAPI, SQLAlchemy or a database.
@@ -22,6 +22,7 @@ from app.domain.ledger.direction import Direction
 from app.domain.ledger.exceptions import (
     AccountCurrencyMismatchError,
     AccountError,
+    AccountNotProvisionedError,
     ChartCycleError,
     ChartError,
     FloorBreachError,
@@ -31,24 +32,32 @@ from app.domain.ledger.exceptions import (
     JournalError,
     MixedCurrencyJournalError,
     NonZeroBalanceCloseError,
+    OperationRequestMismatchError,
+    PostingOperationError,
     TooFewLinesError,
     UnbalancedJournalError,
     UnknownChartAccountError,
     ZeroAmountLineError,
 )
+from app.domain.ledger.fingerprint import RequestFingerprint
 from app.domain.ledger.journal import JournalEntry, JournalLine
 from app.domain.ledger.money import Money
 from app.domain.ledger.operation_id import OperationId
+from app.domain.ledger.posting import AppliedPosting, apply_entry
+from app.domain.ledger.posting_operation import PostingOperation, RejectionReason
 from app.domain.ledger.repository import (
     JournalEntryRepository,
     LedgerAccountRepository,
+    PostingOperationRepository,
 )
 
 __all__ = [
     "AccountClassification",
     "AccountCurrencyMismatchError",
     "AccountError",
+    "AccountNotProvisionedError",
     "AccountReference",
+    "AppliedPosting",
     "CUSTOMER_DEPOSITS_CONTROL",
     "EXTERNAL_RAIL_CONTROL",
     "FEE_INCOME_CONTROL",
@@ -74,9 +83,16 @@ __all__ = [
     "Money",
     "NonZeroBalanceCloseError",
     "OperationId",
+    "OperationRequestMismatchError",
+    "PostingOperation",
+    "PostingOperationError",
+    "PostingOperationRepository",
+    "RejectionReason",
+    "RequestFingerprint",
     "TooFewLinesError",
     "UnknownChartAccountError",
     "UnbalancedJournalError",
     "ZeroAmountLineError",
+    "apply_entry",
     "default_chart",
 ]
