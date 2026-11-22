@@ -91,6 +91,23 @@ class InvalidAccountTransitionError(AccountError):
         super().__init__(f"cannot transition account {from_status} -> {to_status}")
 
 
+class AccountNotProvisionedError(AccountError):
+    def __init__(self, reference: str) -> None:
+        super().__init__(f"account {reference!r} is not provisioned in the ledger")
+
+
+class PostingOperationError(JournalError):
+    """Base class of posting-operation (idempotency record) violations."""
+
+
+class OperationRequestMismatchError(PostingOperationError):
+    def __init__(self, operation_id: str) -> None:
+        super().__init__(
+            f"operation {operation_id!r} was already recorded with a different"
+            " request; resend the original request or use a new operation id"
+        )
+
+
 class NonZeroBalanceCloseError(AccountError):
     def __init__(self, reference: str, balance: int) -> None:
         super().__init__(
