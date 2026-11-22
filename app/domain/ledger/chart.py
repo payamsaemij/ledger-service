@@ -17,7 +17,7 @@ _CODE_PATTERN = re.compile(r"^[1-5]\d{3}$")
 #: Control codes that dynamic (subledger/pseudo) references map onto.
 CUSTOMER_DEPOSITS_CONTROL = "2100"
 FEE_INCOME_CONTROL = "4100"
-EXTERNAL_RAIL_CONTROL = "1200"
+EXTERNAL_RAIL_CONTROL = "2300"
 
 
 
@@ -139,16 +139,16 @@ def default_chart() -> ChartOfAccounts:
                 AccountClassification.ASSET,
                 parent_code="1000",
             ),
-            ChartAccount(
-                EXTERNAL_RAIL_CONTROL,
-                "Due from External Rails",
-                AccountClassification.ASSET,
-                parent_code="1000",
-            ),
             ChartAccount("2000", "Liabilities", AccountClassification.LIABILITY),
             ChartAccount(
                 CUSTOMER_DEPOSITS_CONTROL,
                 "Customer Deposits Control",
+                AccountClassification.LIABILITY,
+                parent_code="2000",
+            ),
+            ChartAccount(
+                EXTERNAL_RAIL_CONTROL,
+                "External Settlements in Transit",
                 AccountClassification.LIABILITY,
                 parent_code="2000",
             ),
