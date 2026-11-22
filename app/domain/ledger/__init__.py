@@ -8,6 +8,7 @@ its rules stay testable without FastAPI, SQLAlchemy or a database.
 from app.domain.ledger.account import LedgerAccount, LedgerAccountStatus
 from app.domain.ledger.account_reference import AccountReference
 from app.domain.ledger.chart import (
+    CASH_CONTROL,
     CUSTOMER_DEPOSITS_CONTROL,
     EXTERNAL_RAIL_CONTROL,
     FEE_INCOME_CONTROL,
@@ -45,6 +46,7 @@ from app.domain.ledger.money import Money
 from app.domain.ledger.operation_id import OperationId
 from app.domain.ledger.posting import AppliedPosting, apply_entry
 from app.domain.ledger.posting_operation import PostingOperation, RejectionReason
+from app.domain.ledger.projection import net_movement
 from app.domain.ledger.repository import (
     JournalEntryRepository,
     LedgerAccountRepository,
@@ -58,6 +60,7 @@ __all__ = [
     "AccountNotProvisionedError",
     "AccountReference",
     "AppliedPosting",
+    "CASH_CONTROL",
     "CUSTOMER_DEPOSITS_CONTROL",
     "EXTERNAL_RAIL_CONTROL",
     "FEE_INCOME_CONTROL",
@@ -95,4 +98,5 @@ __all__ = [
     "ZeroAmountLineError",
     "apply_entry",
     "default_chart",
+    "net_movement",
 ]

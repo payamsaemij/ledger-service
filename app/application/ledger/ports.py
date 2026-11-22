@@ -22,6 +22,17 @@ class OperationAlreadyRecordedError(Exception):
     """
 
 
+class ConcurrentUpdateError(Exception):
+    """Another transaction changed a row this unit of work had loaded.
+
+    Raised by ``UnitOfWork.commit`` or ``flush`` when an optimistic version
+    check fails: the row was loaded WITHOUT a lock and someone else wrote
+    it first. The transaction has been rolled back in full — retry from a
+    fresh unit of work. A posting that locks its accounts (``get_locked``)
+    can never hit this.
+    """
+
+
 class UnitOfWork(Protocol):
     """Transaction boundary of a posting.
 
@@ -38,6 +49,14 @@ class UnitOfWork(Protocol):
     def __enter__(self) -> Self: ...
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None: ...
+
+    def flush(self) -> None:
+        """Send what is staged to the database without committing it.
+
+        The transaction stays open: the writes are invisible to everyone
+        else and the locks are held until commit or rollback.
+        """
+        ...
 
     def commit(self) -> None: ...
 

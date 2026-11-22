@@ -37,7 +37,22 @@ class LedgerAccountRepository(Protocol):
         """
         ...
 
-    def save(self, account: LedgerAccount) -> None: ...
+    def save(self, account: LedgerAccount) -> None:
+        """Write a changed account onto the row this unit of work loaded.
+
+        The account must have come back from ``get``/``get_locked`` (or been
+        added) through the same unit of work, so the write carries the state
+        that unit of work actually saw.
+        """
+        ...
+
+    def journal_balances(self) -> dict[AccountReference, int]:
+        """Every provisioned account's balance as the journal alone says it
+        must be: the net of its lines (zero for an account without lines).
+        This is the reference the stored projection is checked against and
+        rebuilt from — the SQL mirror of the domain's ``net_movement``.
+        """
+        ...
 
 
 class PostingOperationRepository(Protocol):
