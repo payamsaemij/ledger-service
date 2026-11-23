@@ -12,7 +12,9 @@ from starlette.responses import Response
 from app.infrastructure.config import Settings
 from app.infrastructure.db.engine import create_db_engine, create_session_factory
 from app.infrastructure.http.correlation import request_id_var
-from app.presentation.api import health
+from app.presentation.api.router import api_router
+from app.presentation.api.v1 import health
+from app.presentation.error_handlers import register_exception_handlers
 
 _REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9@._-]{8,128}$")
 
@@ -66,12 +68,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ),
         openapi_tags=[
             {"name": "health", "description": "Liveness and readiness probes."},
+            {
+                "name": "accounts",
+                "description": (
+                    "Ledger accounts, their balances and their statements."
+                    " Internal service API: requires the X-Service-Token header."
+                ),
+            },
         ],
         debug=settings.debug,
         lifespan=lifespan,
     )
     application.add_middleware(RequestIDMiddleware)
+    # Root-level probes (the container health check hits /health/live); the
+    # same endpoints and every business router are exposed under /api/v1.
     application.include_router(health.router)
+    application.include_router(api_router)
+    register_exception_handlers(application)
     application.state.settings = settings
     return application
 

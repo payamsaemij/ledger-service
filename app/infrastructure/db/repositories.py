@@ -6,16 +6,21 @@ decides when to commit: that is the unit of work's job.
 """
 
 from collections.abc import Collection
+from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import BigInteger, case, func, select
+from sqlalchemy import BigInteger, ColumnElement, and_, case, func, or_, select, true
 from sqlalchemy.orm import Session
 
 from app.domain.ledger.account import LedgerAccount
 from app.domain.ledger.account_reference import AccountReference
+from app.domain.ledger.currency import Currency
+from app.domain.ledger.direction import Direction
 from app.domain.ledger.journal import JournalEntry
+from app.domain.ledger.money import Money
 from app.domain.ledger.operation_id import OperationId
 from app.domain.ledger.posting_operation import PostingOperation
+from app.domain.ledger.statement import StatementKey, StatementLine, StatementSlice
 from app.infrastructure.db.mappers import (
     account_from_model,
     account_to_model,
@@ -27,6 +32,74 @@ from app.infrastructure.db.mappers import (
 from app.infrastructure.db.models.account import LedgerAccountModel
 from app.infrastructure.db.models.journal import JournalEntryModel, JournalLineModel
 from app.infrastructure.db.models.posting_operation import PostingOperationModel
+
+
+def _signed_amount():
+    """What a journal line does to its account, as a signed number.
+
+    The SQL mirror of the domain's ``net_movement``: a line on the account's
+    normal side adds its amount, a line on the other side subtracts it.
+    Every aggregate over lines goes through this ONE expression, in a query
+    that joins the line to its account row.
+    """
+    return case(
+        (
+            JournalLineModel.direction == LedgerAccountModel.normal_balance,
+            JournalLineModel.amount,
+        ),
+        else_=-JournalLineModel.amount,
+    )
+
+
+def _older_than(key: StatementKey | None) -> ColumnElement[bool] | None:
+    """The lines that come AFTER ``key`` in the statement (strictly older).
+
+    Spelled out per column instead of one row comparison: each form keeps
+    the statement index's column order, so reading a page stays a range
+    scan of that index. ``None`` means "from the top": no condition at all.
+    """
+    if key is None:
+        return None
+    posted_at, entry_id, line_no = key
+    return or_(
+        JournalLineModel.posted_at < posted_at,
+        and_(
+            JournalLineModel.posted_at == posted_at,
+            or_(
+                JournalLineModel.entry_id < entry_id,
+                and_(
+                    JournalLineModel.entry_id == entry_id,
+                    JournalLineModel.line_no < line_no,
+                ),
+            ),
+        ),
+    )
+
+
+def _of_later_entry_than(posted_at: datetime, entry_id: UUID) -> ColumnElement[bool]:
+    """The lines of the ENTRIES that come after a given entry.
+
+    A line is left with the balance after its WHOLE entry (an entry's lines
+    are applied together, netted), so the movement to subtract from the
+    account's current balance is that of later entries only.
+    """
+    return or_(
+        JournalLineModel.posted_at > posted_at,
+        and_(
+            JournalLineModel.posted_at == posted_at,
+            JournalLineModel.entry_id > entry_id,
+        ),
+    )
+
+
+def _newest_first(line=JournalLineModel):
+    """Statement order over a journal line's own key columns."""
+    return (line.posted_at.desc(), line.entry_id.desc(), line.line_no.desc())
+
+
+def _newest_first_of(source):
+    """Statement order over an already-selected set of statement columns."""
+    return (source.c.posted_at.desc(), source.c.entry_id.desc(), source.c.line_no.desc())
 
 
 class SqlAlchemyLedgerAccountRepository:
@@ -93,19 +166,10 @@ class SqlAlchemyLedgerAccountRepository:
         model.status = account.status.value
 
     def journal_balances(self) -> dict[AccountReference, int]:
-        # The SQL mirror of the domain's net_movement: a line on the account's
-        # normal side adds its amount, a line on the other side subtracts it.
-        signed_amount = case(
-            (
-                JournalLineModel.direction == LedgerAccountModel.normal_balance,
-                JournalLineModel.amount,
-            ),
-            else_=-JournalLineModel.amount,
-        )
         totals = self._session.execute(
             select(
                 LedgerAccountModel.reference,
-                func.coalesce(func.sum(signed_amount).cast(BigInteger), 0),
+                func.coalesce(func.sum(_signed_amount()).cast(BigInteger), 0),
             )
             .outerjoin(
                 JournalLineModel,
@@ -134,6 +198,107 @@ class SqlAlchemyJournalEntryRepository:
             )
         )
         return None if model is None else entry_from_model(model)
+
+    def statement_slice(
+        self,
+        reference: AccountReference,
+        *,
+        before: StatementKey | None,
+        limit: int,
+    ) -> StatementSlice:
+        """One page of the account's statement, with the balance each entry left.
+
+        The lines and the balances come from ONE statement, so from ONE
+        snapshot: a posting that commits while the page is being read can
+        never make the page's balances include a line the page does not show.
+        """
+        account = LedgerAccountModel
+        entry = JournalEntryModel
+        line = JournalLineModel
+        reference_value = str(reference)
+
+        # The page: this account's lines after the cursor, newest first.
+        page_query = (
+            select(
+                line.entry_id,
+                line.line_no,
+                line.posted_at,
+                line.direction,
+                line.amount,
+                account.currency,
+                entry.operation_id,
+                entry.reverses_entry_id,
+            )
+            .join(entry, entry.entry_id == line.entry_id)
+            .join(account, account.reference == line.account_reference)
+            .where(line.account_reference == reference_value)
+            .order_by(*_newest_first(line))
+            .limit(limit)
+        )
+        older_than = _older_than(before)
+        if older_than is not None:  # no cursor: the page starts at the top
+            page_query = page_query.where(older_than)
+        page = page_query.cte("page")
+
+        # The distinct entries on the page.
+        entries_on_page = select(page.c.posted_at, page.c.entry_id).distinct().cte("entries_on_page")
+
+        # For each of them, the balance right after its WHOLE entry: the
+        # account's balance as of this read, minus the movement of every
+        # entry AFTER it (its own other lines are not subtracted: they were
+        # applied with it, whether or not they fit on the page).
+        balances = (
+            select(
+                entries_on_page.c.entry_id,
+                (account.balance - func.coalesce(func.sum(_signed_amount()), 0)).label("balance"),
+            )
+            .select_from(account)
+            .join(entries_on_page, true())
+            .outerjoin(
+                line,
+                and_(
+                    line.account_reference == account.reference,
+                    _of_later_entry_than(entries_on_page.c.posted_at, entries_on_page.c.entry_id),
+                ),
+            )
+            .where(account.reference == reference_value)
+            .group_by(entries_on_page.c.entry_id, account.balance)
+            .cte("balances")
+        )
+        # ONE statement: every line of the page together with the balance
+        # its whole entry left behind.
+        rows = self._session.execute(
+            select(
+                page.c.entry_id,
+                page.c.line_no,
+                page.c.posted_at,
+                page.c.direction,
+                page.c.amount,
+                page.c.currency,
+                page.c.operation_id,
+                page.c.reverses_entry_id,
+                balances.c.balance,
+            )
+            # Inner join: a balance exists exactly for every entry on the page.
+            .join(balances, balances.c.entry_id == page.c.entry_id)
+            .order_by(*_newest_first_of(page))
+        ).all()
+        return StatementSlice(
+            lines=tuple(
+                StatementLine(
+                    entry_id=row.entry_id,
+                    line_no=row.line_no,
+                    posted_at=row.posted_at,
+                    operation_id=OperationId(row.operation_id),
+                    account=reference,
+                    direction=Direction(row.direction),
+                    amount=Money(row.amount, Currency(row.currency)),
+                    reverses_entry_id=row.reverses_entry_id,
+                )
+                for row in rows
+            ),
+            balance_after={row.entry_id: int(row.balance) for row in rows},
+        )
 
 
 class SqlAlchemyPostingOperationRepository:

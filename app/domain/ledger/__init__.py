@@ -52,6 +52,7 @@ from app.domain.ledger.repository import (
     LedgerAccountRepository,
     PostingOperationRepository,
 )
+from app.domain.ledger.statement import StatementKey, StatementLine, StatementSlice
 
 __all__ = [
     "AccountClassification",
@@ -92,6 +93,9 @@ __all__ = [
     "PostingOperationRepository",
     "RejectionReason",
     "RequestFingerprint",
+    "StatementKey",
+    "StatementLine",
+    "StatementSlice",
     "TooFewLinesError",
     "UnknownChartAccountError",
     "UnbalancedJournalError",

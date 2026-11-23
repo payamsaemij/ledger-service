@@ -66,6 +66,8 @@ def entry_to_model(entry: JournalEntry) -> JournalEntryModel:
         lines=[
             JournalLineModel(
                 line_no=number,
+                entry_id=entry.entry_id,
+                posted_at=entry.posted_at,
                 account_reference=str(line.account),
                 direction=line.direction.value,
                 amount=line.amount.amount,
