@@ -10,6 +10,7 @@ the commit-time balance guard.
 import uuid
 
 import pytest
+from alembic.config import Config
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 
@@ -26,9 +27,10 @@ _INSERT_ENTRY = (
     "INSERT INTO journal_entries (entry_id, operation_id, currency, posted_at)"
     " VALUES (:entry, :operation, 'IRR', now())"
 )
+_ENTRY_POSTED_AT = "(SELECT posted_at FROM journal_entries WHERE entry_id = :entry)"
 _INSERT_LINE = (
-    "INSERT INTO journal_lines (entry_id, line_no, account_reference, direction, amount)"
-    " VALUES (:entry, :line_no, :account, :direction, :amount)"
+    "INSERT INTO journal_lines (entry_id, posted_at, line_no, account_reference, direction,"
+    " amount) VALUES (:entry, " + _ENTRY_POSTED_AT + ", :line_no, :account, :direction, :amount)"
 )
 _INSERT_OPERATION = (
     "INSERT INTO posting_operations (operation_id, request_fingerprint, recorded_at,"
@@ -162,7 +164,26 @@ class TestForeignKeys:
     def test_a_line_must_belong_to_an_existing_entry(self, engine):
         _account(engine)
         _expect_constraint(
-            engine, _INSERT_LINE, _line_params(uuid.uuid4(), 1),
+            engine,
+            # An explicit time, so it is the entry's existence that is refused
+            # (and not a missing value).
+            "INSERT INTO journal_lines (entry_id, posted_at, line_no, account_reference,"
+            " direction, amount) VALUES (:entry, now(), 1, :account, 'DEBIT', 100)",
+            {"entry": uuid.uuid4(), "account": str(ALICE)},
+            "ForeignKeyViolation", "fk_journal_lines_journal_entries_entry_id",
+        )
+
+    def test_a_line_must_carry_its_entry_own_posting_time(self, engine):
+        """The copy on the line feeds the statement index, so it may never
+        differ from the entry's own time."""
+        _account(engine)
+        entry, _ = _entry(engine)
+        _expect_constraint(
+            engine,
+            "INSERT INTO journal_lines (entry_id, posted_at, line_no, account_reference,"
+            " direction, amount) VALUES (:entry, now() - interval '1 second', 1, :account,"
+            " 'DEBIT', 100)",
+            {"entry": entry, "account": str(ALICE)},
             "ForeignKeyViolation", "fk_journal_lines_journal_entries_entry_id",
         )
 
@@ -414,14 +435,34 @@ class TestModelsMatchTheMigration:
     def test_the_migration_can_be_undone_and_redone(self, engine):
         """``downgrade`` must really remove everything ``upgrade`` created."""
         from alembic import command
-        from alembic.config import Config
 
-        from tests.integration.conftest import PROJECT_ROOT, SUITE_DB_URL
+        from tests.integration.conftest import SUITE_DB_URL
+        from tests.support.database import PROJECT_ROOT
 
         alembic_config = Config(str(PROJECT_ROOT / "alembic.ini"))
         alembic_config.attributes["db_url"] = SUITE_DB_URL
         engine.dispose()  # no pooled connection may hold a lock on the tables
         try:
+            # One step at a time: each revision's own downgrade must work.
+            command.downgrade(alembic_config, "70fc67a01809")
+            with engine.connect() as connection:
+                columns = connection.execute(
+                    text(
+                        "SELECT count(*) FROM information_schema.columns"
+                        " WHERE table_name = 'journal_lines' AND column_name = 'posted_at'"
+                    )
+                ).scalar_one()
+            assert columns == 0  # the statement index revision is fully undone
+            command.upgrade(alembic_config, "head")
+            with engine.connect() as connection:
+                index = connection.execute(
+                    text(
+                        "SELECT count(*) FROM pg_indexes"
+                        " WHERE indexname = 'ix_journal_lines_statement'"
+                    )
+                ).scalar_one()
+            assert index == 1
+
             command.downgrade(alembic_config, "base")
             with engine.connect() as connection:
                 tables = connection.execute(

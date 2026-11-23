@@ -20,6 +20,9 @@ from app.domain.ledger import (
     LedgerAccount,
     OperationId,
     PostingOperation,
+    StatementKey,
+    StatementLine,
+    StatementSlice,
     default_chart,
     net_movement,
 )
@@ -137,6 +140,54 @@ class _Journal:
             if entry.operation_id == operation_id:
                 return entry
         return None
+
+    def statement_slice(
+        self,
+        reference: AccountReference,
+        *,
+        before: StatementKey | None,
+        limit: int,
+    ) -> StatementSlice:
+        """The reference definition in Python, straight from the contract:
+        the account's lines in statement order, and the balance right after
+        the first one returned."""
+        all_lines = sorted(
+            (
+                StatementLine(
+                    entry_id=entry.entry_id,
+                    line_no=number,
+                    posted_at=entry.posted_at,
+                    operation_id=entry.operation_id,
+                    account=reference,
+                    direction=line.direction,
+                    amount=line.amount,
+                    reverses_entry_id=entry.reverses_entry_id,
+                )
+                for entry in self._store.entries.values()
+                for number, line in enumerate(entry.lines, start=1)
+                if line.account == reference
+            ),
+            key=lambda line: line.key,
+            reverse=True,  # newest first
+        )
+        if before is None:
+            lines = all_lines
+        else:
+            lines = [line for line in all_lines if line.key < before]
+        page = tuple(lines[:limit])
+        account = self._store.accounts[reference]
+
+        def balance_after_entry_of(line: StatementLine) -> int:
+            """The reference definition of the repository contract: the stored
+            balance minus the movement of every LATER entry."""
+            entry_key = (line.posted_at, line.entry_id)
+            later = [other for other in all_lines if (other.posted_at, other.entry_id) > entry_key]
+            return account.balance.amount - net_movement(account.normal_balance, later)
+
+        return StatementSlice(
+            lines=page,
+            balance_after={line.entry_id: balance_after_entry_of(line) for line in page},
+        )
 
 
 class _Operations:

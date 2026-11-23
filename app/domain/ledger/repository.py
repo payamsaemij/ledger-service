@@ -13,6 +13,7 @@ from app.domain.ledger.account_reference import AccountReference
 from app.domain.ledger.journal import JournalEntry
 from app.domain.ledger.operation_id import OperationId
 from app.domain.ledger.posting_operation import PostingOperation
+from app.domain.ledger.statement import StatementKey, StatementSlice
 
 
 class JournalEntryRepository(Protocol):
@@ -21,6 +22,24 @@ class JournalEntryRepository(Protocol):
     def get(self, entry_id: UUID) -> JournalEntry | None: ...
 
     def find_by_operation(self, operation_id: OperationId) -> JournalEntry | None: ...
+
+    def statement_slice(
+        self,
+        reference: AccountReference,
+        *,
+        before: StatementKey | None,
+        limit: int,
+    ) -> StatementSlice:
+        """One page of an account's statement, newest first.
+
+        Returns the account's lines that are strictly older than ``before``
+        (every line when ``before`` is None), in statement order, at most
+        ``limit`` of them — together with the balance each entry on the
+        page left behind (after its whole movement). The lines and the
+        balances MUST come from a single consistent read: a page may never
+        mix state from before and after a posting.
+        """
+        ...
 
 
 class LedgerAccountRepository(Protocol):

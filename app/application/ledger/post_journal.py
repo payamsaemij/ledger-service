@@ -26,6 +26,7 @@ posting) and it replays the winner's recorded outcome.
 """
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import Enum
 from uuid import UUID
 
@@ -107,6 +108,12 @@ class PostJournalHandler:
             entry = JournalEntry.post(command.operation_id, command.lines)
             references = {line.account for line in entry.lines}
             accounts = uow.accounts.get_locked(references).values()
+            # The locks are held: stamp the entry NOW. Postings on one
+            # account are serialised by its row lock, so entries stamped at
+            # this point are ordered exactly as their movements were applied
+            # — and a statement (which follows posted_at) shows the balances
+            # the account really went through.
+            entry = entry.stamped(datetime.now(UTC))
 
             try:
                 applied = apply_entry(entry, accounts)

@@ -8,7 +8,7 @@ single currency) or not at all.
 
 import uuid
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Self
 from uuid import UUID
@@ -94,6 +94,16 @@ class JournalEntry:
             posted_at=posted_at or datetime.now(UTC),
             reverses_entry_id=reverses_entry_id,
         )
+
+    def stamped(self, posted_at: datetime) -> Self:
+        """The same entry, carrying the moment it was applied.
+
+        The posting use case stamps the entry only once it holds the account
+        locks, so ``posted_at`` orders entries the way their movements were
+        actually applied — and a statement's running balances, which follow
+        that order, are the balances the account really went through.
+        """
+        return replace(self, posted_at=posted_at)
 
     def totals(self) -> dict[tuple[Direction, object], int]:
         """Signed-side totals per (direction, currency)."""

@@ -9,6 +9,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     SmallInteger,
     String,
@@ -31,7 +32,13 @@ class JournalEntryModel(Base):
     """
 
     __tablename__ = "journal_entries"
-    __table_args__ = (UniqueConstraint("operation_id"), Index("ix_journal_entries_posted_at", "posted_at"))
+    __table_args__ = (
+        UniqueConstraint("operation_id"),
+        # The target of the lines' composite foreign key: a line carries its
+        # entry's posting time, and this is what ties the two together.
+        UniqueConstraint("entry_id", "posted_at", name="uq_journal_entries_entry_id_posted_at"),
+        Index("ix_journal_entries_posted_at", "posted_at"),
+    )
 
     entry_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
     operation_id: Mapped[str] = mapped_column(String(128))
@@ -55,16 +62,28 @@ class JournalLineModel(Base):
         CheckConstraint("direction IN ('DEBIT', 'CREDIT')", name="direction_values"),
         CheckConstraint("amount > 0", name="amount_positive"),
         UniqueConstraint("entry_id", "line_no", name="uq_journal_lines_entry_position"),
-        # The statement query of Issue 9: a page of an account's lines.
-        Index("ix_journal_lines_account", "account_reference", "entry_id"),
+        # The entry must exist AND the copied posting time must equal the
+        # entry's own: the statement index below orders by this column, so
+        # it may never drift from the truth on the entry.
+        ForeignKeyConstraint(
+            ["entry_id", "posted_at"],
+            ["journal_entries.entry_id", "journal_entries.posted_at"],
+            name="fk_journal_lines_journal_entries_entry_id",
+            ondelete="RESTRICT",
+        ),
+        # An account's statement (Issue 9): a page is a range of this index,
+        # read newest first — its cost grows with how far back the reader
+        # pages, not with how many lines the account has.
+        Index("ix_journal_lines_statement", "account_reference", "posted_at", "entry_id", "line_no"),
     )
 
     line_id: Mapped[uuid.UUID] = mapped_column(
         Uuid, primary_key=True, server_default=text("gen_random_uuid()")
     )
-    entry_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("journal_entries.entry_id", ondelete="RESTRICT")
-    )
+    entry_id: Mapped[uuid.UUID] = mapped_column(Uuid)
+    # The entry's posting time, copied onto the line (enforced equal by the
+    # composite foreign key above).
+    posted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     line_no: Mapped[int] = mapped_column(SmallInteger)
     # A line may only ever touch an account the ledger has provisioned.
     account_reference: Mapped[str] = mapped_column(

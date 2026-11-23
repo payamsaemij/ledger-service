@@ -1,14 +1,17 @@
-"""Health probes via the real app (needs a reachable ledger_db)."""
+"""Health probes via the real app — and open to everyone, token or not.
+
+The container health check carries no credentials, so the probes must stay
+reachable without the service token (at the root and under /api/v1)."""
 
 
-def test_liveness_returns_200(client) -> None:
+def test_liveness_returns_200_without_a_token(client) -> None:
     response = client.get("/health/live")
     assert response.status_code == 200
     assert response.json() == {"status": "alive"}
 
 
 def test_readiness_reports_database_up(client) -> None:
-    response = client.get("/health/ready")
+    response = client.get("/api/v1/health/ready")
     assert response.status_code == 200
     assert response.json() == {"status": "ready", "database": "up"}
 

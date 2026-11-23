@@ -1,9 +1,29 @@
+"""Presentation dependencies: database access, unit of work, service auth.
+
+Authentication here is service-to-service: the ledger's API is called by
+other services, never by customers, and a caller proves what it is with
+the shared ``X-Service-Token``. Possession of the token is necessary for
+every business endpoint; the health probes stay open (the platform's
+health checks carry no credentials).
+"""
+
+import secrets
 from collections.abc import Generator
 
-from fastapi import Request
+from fastapi import Depends, HTTPException, Request, Security, status
+from fastapi.security import APIKeyHeader
 from sqlalchemy.orm import Session
 
+from app.application.ledger.ports import UnitOfWork
 from app.infrastructure.config import Settings
+from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
+
+#: Named in the OpenAPI document, so every protected endpoint shows it.
+_service_token = APIKeyHeader(
+    name="X-Service-Token",
+    auto_error=False,  # answered below with one fixed detail, whatever is wrong
+    description="Shared secret of the platform's services.",
+)
 
 
 def get_settings(request: Request) -> Settings:
@@ -16,3 +36,27 @@ def get_session(request: Request) -> Generator[Session]:
         yield session
     finally:
         session.close()
+
+
+def get_uow(request: Request) -> UnitOfWork:
+    """A fresh unit of work per request."""
+    return SqlAlchemyUnitOfWork(request.app.state.session_factory)
+
+
+def require_service_token(
+    x_service_token: str | None = Security(_service_token),
+    settings: Settings = Depends(get_settings),
+) -> None:
+    """Refuse the request unless it carries the shared service token.
+
+    The comparison runs in constant time, and the answer is the same
+    whether the token is missing or merely wrong: a caller learns nothing
+    about the secret from the response. The token itself is never logged.
+    """
+    if x_service_token is None or not secrets.compare_digest(
+        x_service_token.encode("utf-8"), settings.service_token.encode("utf-8")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="invalid or missing service token",
+        )

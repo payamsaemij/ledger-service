@@ -1,5 +1,6 @@
 """PostJournalHandler — idempotency, atomicity and the final-outcome rule."""
 
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -192,3 +193,43 @@ def test_the_unique_race_loser_replays_the_winners_outcome(world: World) -> None
     assert result.journal_entry_id == winner_entry.entry_id
     assert _balance(world, ALICE) == irr(999_875)  # posted exactly once
     assert world.posted() == 1
+
+
+def test_the_entry_is_stamped_once_the_account_locks_are_held(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``posted_at`` orders a statement, so it must follow the order in which
+    postings were APPLIED (under the account locks), not the order in which
+    the requests started (before the locks).
+
+    The use case stamps the entry after ``get_locked`` returns; the test
+    replaces the use case's clock with one that is only readable once the
+    locks are held.
+    """
+    import datetime as clock
+
+    from app.application.ledger import post_journal
+
+    applied_at = clock.datetime(2026, 1, 1, 12, 0, 5, tzinfo=clock.UTC)
+    locks_held = False
+
+    def now(tz):
+        assert locks_held, "the entry was stamped before the account locks were held"
+        return applied_at
+
+    monkeypatch.setattr(post_journal, "datetime", SimpleNamespace(now=now))
+    accounts_of = world.handler._uow.accounts
+    original = accounts_of.get_locked
+
+    def get_locked_and_note(references):
+        nonlocal locks_held
+        locked = original(references)
+        locks_held = True
+        return locked
+
+    accounts_of.get_locked = get_locked_and_note
+
+    result = world.handler.handle(PostJournalCommand(operation(), transfer_lines()))
+
+    assert world.store.entries[result.journal_entry_id].posted_at == applied_at
+    assert locks_held
