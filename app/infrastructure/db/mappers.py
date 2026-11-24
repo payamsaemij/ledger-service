@@ -16,9 +16,14 @@ from app.domain.ledger.journal import JournalEntry, JournalLine
 from app.domain.ledger.money import Money
 from app.domain.ledger.operation_id import OperationId
 from app.domain.ledger.posting_operation import PostingOperation, RejectionReason
+from app.domain.ledger.reservation import Reservation, ReservationChange, ReservationStatus
 from app.infrastructure.db.models.account import LedgerAccountModel
 from app.infrastructure.db.models.journal import JournalEntryModel, JournalLineModel
 from app.infrastructure.db.models.posting_operation import PostingOperationModel
+from app.infrastructure.db.models.reservation import (
+    ReservationHistoryModel,
+    ReservationModel,
+)
 
 # --- ledger accounts ---------------------------------------------------------
 
@@ -30,6 +35,7 @@ def account_to_model(account: LedgerAccount) -> LedgerAccountModel:
         normal_balance=account.normal_balance.value,
         currency=account.currency.value,
         balance=account.balance.amount,
+        reserved=account.reserved.amount,
         min_balance=account.min_balance.amount,
         status=account.status.value,
         bank_account_id=account.bank_account_id,
@@ -47,6 +53,7 @@ def account_from_model(model: LedgerAccountModel) -> LedgerAccount:
         normal_balance=Direction(model.normal_balance),
         currency=currency,
         balance=Money(model.balance, currency),
+        reserved=Money(model.reserved, currency),
         min_balance=Money(model.min_balance, currency),
         status=LedgerAccountStatus(model.status),
         bank_account_id=model.bank_account_id,
@@ -122,3 +129,65 @@ def operation_from_model(model: PostingOperationModel) -> PostingOperation:
         else RejectionReason(model.rejection_reason),
         rejection_detail=model.rejection_detail,
     )
+
+# --- reservations --------------------------------------------------------------
+
+
+def apply_reservation(model: ReservationModel, reservation: Reservation) -> ReservationModel:
+    """Write every reservation field onto ``model`` and return it."""
+    model.reservation_id = reservation.reservation_id
+    model.account_reference = str(reservation.account)
+    model.operation_id = str(reservation.operation_id)
+    model.request_fingerprint = reservation.request_fingerprint.value
+    model.currency = reservation.amount.currency.value
+    model.amount = reservation.amount.amount
+    model.status = reservation.status.value
+    model.expires_at = reservation.expires_at
+    model.created_at = reservation.created_at
+    model.ended_at = reservation.ended_at
+    model.captured_amount = _amount_or_none(reservation.captured_amount)
+    model.journal_entry_id = reservation.journal_entry_id
+    model.reason = reservation.reason
+    model.reference = reservation.reference
+    return model
+
+
+def reservation_to_model(reservation: Reservation) -> ReservationModel:
+    return apply_reservation(ReservationModel(), reservation)
+
+
+def reservation_from_model(model: ReservationModel) -> Reservation:
+    currency = Currency(model.currency)
+    return Reservation(
+        reservation_id=model.reservation_id,
+        account=AccountReference(model.account_reference),
+        amount=Money(model.amount, currency),
+        status=ReservationStatus(model.status),
+        expires_at=model.expires_at,
+        created_at=model.created_at,
+        operation_id=OperationId(model.operation_id),
+        request_fingerprint=RequestFingerprint(model.request_fingerprint),
+        captured_amount=(
+            None if model.captured_amount is None else Money(model.captured_amount, currency)
+        ),
+        journal_entry_id=model.journal_entry_id,
+        ended_at=model.ended_at,
+        reason=model.reason,
+        reference=model.reference,
+    )
+
+
+def change_to_model(change: ReservationChange) -> ReservationHistoryModel:
+    return ReservationHistoryModel(
+        reservation_id=change.reservation_id,
+        account_reference=str(change.account),
+        from_status=None if change.from_status is None else change.from_status.value,
+        to_status=change.to_status.value,
+        amount=change.amount.amount,
+        changed_at=change.changed_at,
+        reason=change.reason,
+    )
+
+
+def _amount_or_none(money: Money | None) -> int | None:
+    return None if money is None else money.amount

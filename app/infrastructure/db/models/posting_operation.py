@@ -33,7 +33,14 @@ class PostingOperationModel(Base):
     request_fingerprint: Mapped[str] = mapped_column(CHAR(64))
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     journal_entry_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("journal_entries.entry_id", ondelete="RESTRICT")
+        ForeignKey(
+            "journal_entries.entry_id",
+            ondelete="RESTRICT",
+            # Checked at COMMIT: a posting writes the entry and this record
+            # in one transaction, so the order of the statements cannot matter.
+            deferrable=True,
+            initially="DEFERRED",
+        )
     )
     rejection_reason: Mapped[str | None] = mapped_column(String(24))
     rejection_detail: Mapped[str | None] = mapped_column(Text)

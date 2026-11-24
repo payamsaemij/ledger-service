@@ -85,7 +85,14 @@ def balance(engine: Engine, reference: AccountReference) -> int:
 
 def count(engine: Engine, table: str) -> int:
     """Row count of one of the suite's tables (test isolation checks)."""
-    if table not in {"ledger_accounts", "journal_entries", "journal_lines", "posting_operations"}:
+    if table not in {
+        "ledger_accounts",
+        "journal_entries",
+        "journal_lines",
+        "posting_operations",
+        "reservations",
+        "reservation_status_history",
+    }:
         raise ValueError(f"not a suite table: {table!r}")
     with engine.connect() as connection:
         return int(connection.execute(text(f"SELECT count(*) FROM {table}")).scalar_one())

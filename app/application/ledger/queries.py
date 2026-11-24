@@ -24,6 +24,8 @@ from app.domain.ledger import (
     AccountNotProvisionedError,
     AccountReference,
     LedgerAccount,
+    Reservation,
+    ReservationNotFoundError,
     StatementKey,
     StatementLine,
     net_movement,
@@ -45,6 +47,7 @@ class AccountBalance:
     account: AccountReference
     currency: str
     balance: int
+    reserved: int
     available_balance: int
     status: str
 
@@ -105,10 +108,25 @@ class GetBalanceHandler:
             account=account.reference,
             currency=account.currency.value,
             balance=account.balance.amount,
-            # v1: nothing is ever reserved, so the whole balance is available.
+            reserved=account.reserved.amount,
             available_balance=account.available_balance.amount,
             status=account.status.value,
         )
+
+
+class GetReservationHandler:
+    """Reads one reservation."""
+
+    def __init__(self, uow: UnitOfWork) -> None:
+        self._uow = uow
+
+    def handle(self, reservation_id: UUID) -> Reservation:
+        with self._uow as uow:
+            reservation = uow.reservations.get(reservation_id)
+            uow.rollback()
+        if reservation is None:
+            raise ReservationNotFoundError(reservation_id)
+        return reservation
 
 
 class GetStatementHandler:

@@ -417,6 +417,39 @@ class TestTheSchemaHoldsTheWholeVocabulary:
         assert count(engine, "posting_operations") == 1
 
 
+def _reservation_schema_facts(engine) -> tuple[int, int, int, int]:
+    """What the reservations revision creates, counted: its two tables, the
+    account's ``reserved`` column, the foreign keys it made deferrable, and
+    its trigger function."""
+    with engine.connect() as connection:
+        tables = connection.execute(
+            text(
+                "SELECT count(*) FROM information_schema.tables"
+                " WHERE table_schema = 'public' AND table_name IN"
+                " ('reservations', 'reservation_status_history')"
+            )
+        ).scalar_one()
+        reserved = connection.execute(
+            text(
+                "SELECT count(*) FROM information_schema.columns"
+                " WHERE table_name = 'ledger_accounts' AND column_name = 'reserved'"
+            )
+        ).scalar_one()
+        deferrable = connection.execute(
+            text(
+                "SELECT count(*) FROM pg_constraint WHERE contype = 'f' AND condeferrable"
+                " AND conname IN ('fk_journal_lines_journal_entries_entry_id',"
+                " 'fk_posting_operations_journal_entries_journal_entry_id',"
+                " 'fk_reservations_journal_entries_journal_entry_id',"
+                " 'fk_reservation_status_history_reservations_reservation_id')"
+            )
+        ).scalar_one()
+        functions = connection.execute(
+            text("SELECT count(*) FROM pg_proc WHERE proname = 'reservations_forbid_rewrite'")
+        ).scalar_one()
+    return int(tables), int(reserved), int(deferrable), int(functions)
+
+
 class TestModelsMatchTheMigration:
     def test_the_migration_and_the_models_agree(self, engine):
         """Autogenerate must find nothing left to change: model == database."""
@@ -444,6 +477,11 @@ class TestModelsMatchTheMigration:
         engine.dispose()  # no pooled connection may hold a lock on the tables
         try:
             # One step at a time: each revision's own downgrade must work.
+            command.downgrade(alembic_config, "372c96f0cebe")
+            assert _reservation_schema_facts(engine) == (0, 0, 0, 0)
+            command.upgrade(alembic_config, "head")
+            assert _reservation_schema_facts(engine) == (2, 1, 4, 1)
+
             command.downgrade(alembic_config, "70fc67a01809")
             with engine.connect() as connection:
                 columns = connection.execute(
@@ -470,13 +508,15 @@ class TestModelsMatchTheMigration:
                         "SELECT table_name FROM information_schema.tables"
                         " WHERE table_schema = 'public' AND table_name IN"
                         " ('ledger_accounts', 'journal_entries', 'journal_lines',"
-                        " 'posting_operations')"
+                        " 'posting_operations', 'reservations',"
+                        " 'reservation_status_history')"
                     )
                 ).scalars().all()
                 functions = connection.execute(
                     text(
                         "SELECT count(*) FROM pg_proc WHERE proname IN"
-                        " ('ledger_forbid_rewrite', 'ledger_assert_entry_balanced')"
+                        " ('ledger_forbid_rewrite', 'ledger_assert_entry_balanced',"
+                        " 'reservations_forbid_rewrite')"
                     )
                 ).scalar_one()
             assert tables == []

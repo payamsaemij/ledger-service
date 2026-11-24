@@ -1,9 +1,10 @@
 """Scratch PostgreSQL databases for the test suites that need real infrastructure.
 
-Each suite (integration, API) gets its own scratch database: created
-through the banking-infra admin credentials, migrated with
-``alembic upgrade head`` and dropped when the run finishes. The real
-``ledger_db`` is never touched.
+Each suite (integration, API) gets its own scratch database — named after
+the suite AND the process, so that two runs at the same time cannot touch
+each other's — created through the banking-infra admin credentials,
+migrated with ``alembic upgrade head`` and dropped when the run finishes.
+The real ``ledger_db`` is never touched.
 
 The database the application connects to is chosen by the ``LEDGER_DB_*``
 environment variables, which win over the repo ``.env``. A suite therefore
@@ -37,7 +38,10 @@ LEDGER_ROLE = "ledger_user"
 
 #: Every table of the ledger, truncated together after each test (one
 #: statement, so the foreign keys between them never interfere).
-ALL_TABLES = "ledger_accounts, journal_entries, journal_lines, posting_operations"
+ALL_TABLES = (
+    "ledger_accounts, journal_entries, journal_lines, posting_operations,"
+    " reservations, reservation_status_history"
+)
 
 
 def read_env_file(path: Path) -> dict[str, str]:
@@ -82,7 +86,11 @@ def scratch_suite(
     top of a suite's conftest, before anything builds a ``Settings``.
     """
     infra_env = read_env_file(BANKING_INFRA_ENV_FILE)  # absent in CI: env vars then
-    test_db_name = os.environ.get(test_db_env, default_name)
+    # The process id makes the name this run's own: two test runs at the same
+    # time (a terminal and an IDE) each get a database, so neither can drop
+    # the other's from under it. A run that is killed outright leaves its
+    # database behind; one that ends any other way drops it.
+    test_db_name = os.environ.get(test_db_env) or f"{default_name}_{os.getpid()}"
     if not test_db_name.isidentifier():
         # The suite drops this database: refuse anything that is not identifier-safe.
         raise RuntimeError(f"{test_db_env} is not a safe scratch name: {test_db_name!r}")

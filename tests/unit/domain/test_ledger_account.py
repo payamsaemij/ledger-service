@@ -16,6 +16,7 @@ from app.domain.ledger import (
     Direction,
     FloorBreachError,
     InactiveAccountError,
+    InsufficientAvailableBalanceError,
     InvalidAccountTransitionError,
     JournalLine,
     LedgerAccount,
@@ -164,12 +165,151 @@ def test_lines_of_another_account_are_rejected() -> None:
         _provision().apply_lines((_line(bob, Direction.CREDIT, 1),))
 
 
-# --- reprojection (rebuild from the journal only) ----------------------------
+# --- reprojection (rebuild from the journal and the reservations) -------------
 
 
 def test_reproject_sets_the_balance_the_journal_adds_up_to() -> None:
     rebuilt = _funded(1_000).reproject(_irr(700))
     assert rebuilt.balance == _irr(700)
+
+
+def test_reproject_restores_the_reserved_amount_as_well() -> None:
+    account = _funded(1_000).reserve(_irr(300))
+
+    rebuilt = account.reproject(_irr(1_000), _irr(100))  # only 100 is really held
+    assert (rebuilt.reserved, rebuilt.available_balance) == (_irr(100), _irr(900))
+
+    # Without a reserved amount, only the balance is rebuilt.
+    assert account.reproject(_irr(2_000)).reserved == _irr(300)
+
+
+def test_reproject_refuses_to_reserve_more_than_the_available_floor_allows() -> None:
+    with pytest.raises(FloorBreachError):
+        _funded(1_000).reproject(_irr(1_000), _irr(1_001))
+
+
+# --- holds -------------------------------------------------------------------
+
+
+def test_an_account_opens_with_nothing_reserved() -> None:
+    account = _funded(1_000)
+
+    assert account.reserved == _irr(0)
+    assert account.available_balance == _irr(1_000)
+
+
+def test_a_hold_reserves_funds_without_moving_the_balance() -> None:
+    account = _funded(1_000)
+
+    held = account.reserve(_irr(300))
+
+    assert held.balance == _irr(1_000)  # the ledger balance is untouched
+    assert held.reserved == _irr(300)
+    assert held.available_balance == _irr(700)
+    assert account.reserved == _irr(0)  # the original is untouched
+
+
+def test_holds_accumulate_up_to_the_whole_available_balance() -> None:
+    account = _funded(1_000).reserve(_irr(300)).reserve(_irr(700))
+
+    assert (account.reserved, account.available_balance) == (_irr(1_000), _irr(0))
+
+
+def test_a_hold_larger_than_what_is_available_is_refused() -> None:
+    account = _funded(1_000).reserve(_irr(800))
+
+    with pytest.raises(InsufficientAvailableBalanceError) as exc_info:
+        account.reserve(_irr(300))
+
+    assert (exc_info.value.available, exc_info.value.requested, exc_info.value.floor) == (
+        200,
+        300,
+        0,
+    )
+    assert account.reserved == _irr(800)  # refused means untouched
+
+
+def test_a_hold_may_not_take_the_floor_either() -> None:
+    account = _with_floor(_funded(1_000), 500)
+
+    with pytest.raises(InsufficientAvailableBalanceError) as exc_info:
+        account.reserve(_irr(501)
+    )
+    assert exc_info.value.floor == 500
+    assert account.reserve(_irr(500)).available_balance == _irr(500)
+
+
+def test_a_hold_must_be_positive() -> None:
+    with pytest.raises(AccountError, match="positive amount"):
+        _funded(1_000).reserve(_irr(0))
+
+
+def test_a_suspended_account_takes_no_new_holds() -> None:
+    with pytest.raises(InactiveAccountError, match="SUSPENDED"):
+        _funded(1_000).suspend().reserve(_irr(100))
+
+
+def test_releasing_gives_the_funds_back() -> None:
+    account = _funded(1_000).reserve(_irr(300))
+
+    released = account.unreserve(_irr(300))
+
+    assert (released.reserved, released.available_balance) == (_irr(0), _irr(1_000))
+
+
+def test_more_than_what_is_held_cannot_be_released() -> None:
+    with pytest.raises(AccountError, match="cannot be released"):
+        _funded(1_000).reserve(_irr(300)).unreserve(_irr(301))
+
+
+def test_held_money_cannot_be_spent_by_a_posting() -> None:
+    account = _funded(1_000).reserve(_irr(800))
+
+    with pytest.raises(FloorBreachError) as exc_info:
+        account.apply_lines((_line(ALICE, Direction.DEBIT, 300),))
+
+    assert exc_info.value.resulting_balance == -100  # 1,000 - 300 - 800
+    assert account.balance == _irr(1_000)  # refused means untouched
+    # Everything that IS available can still be spent.
+    assert account.apply_lines((_line(ALICE, Direction.DEBIT, 200),)).available_balance == _irr(0)
+
+
+def test_the_floor_is_checked_against_what_would_be_left_available() -> None:
+    account = _with_floor(_funded(1_000), 100).reserve(_irr(800))
+
+    with pytest.raises(FloorBreachError) as exc_info:
+        account.apply_lines((_line(ALICE, Direction.DEBIT, 150),))
+
+    assert (exc_info.value.resulting_balance, exc_info.value.floor) == (50, 100)
+
+
+def test_credits_are_never_blocked_by_holds() -> None:
+    account = _funded(1_000).reserve(_irr(1_000))
+
+    richer = account.apply_lines((_line(ALICE, Direction.CREDIT, 500),))
+
+    assert (richer.balance, richer.reserved, richer.available_balance) == (
+        _irr(1_500),
+        _irr(1_000),
+        _irr(500),
+    )
+
+
+def test_a_debit_normal_account_reserves_its_balance_the_same_way() -> None:
+    cash = _funded(1_000, CASH).reserve(_irr(400))
+
+    assert cash.available_balance == _irr(600)
+    with pytest.raises(FloorBreachError):  # a credit lowers a debit-normal account
+        cash.apply_lines((_line(CASH, Direction.CREDIT, 700),))
+
+
+def test_an_account_cannot_be_in_an_impossible_held_state() -> None:
+    with pytest.raises(AccountError, match="more than its balance"):
+        replace(_funded(1_000), reserved=_irr(1_001))
+    with pytest.raises(ValueError, match="non-negative"):  # Money forbids it outright
+        _irr(-1)
+    with pytest.raises(FloorBreachError):  # below the floor once holds are counted
+        replace(_with_floor(_funded(1_000), 100), reserved=_irr(950))
 
 
 def test_reproject_refuses_a_balance_below_the_floor() -> None:

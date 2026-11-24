@@ -76,7 +76,8 @@ class TestGetBalance:
             account=ALICE,
             currency="IRR",
             balance=1_000_300,
-            available_balance=1_000_300,  # v1: nothing is reserved
+            reserved=0,  # nothing is held
+            available_balance=1_000_300,
             status="ACTIVE",
         )
 

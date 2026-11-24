@@ -100,6 +100,7 @@ class TestBalance:
             "account_reference": str(ALICE),
             "currency": "IRR",
             "balance": 1_300,
+            "reserved": 0,  # nothing is held
             "available_balance": 1_300,
             "status": "ACTIVE",
         }

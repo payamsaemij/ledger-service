@@ -8,7 +8,9 @@ One unit of work (one database transaction) per call:
 2. Request validation. ``JournalEntry.post`` enforces the accounting
    invariants; a malformed request raises and records nothing.
 3. Apply. The touched accounts are loaded (locked, in the real unit of
-   work) and the entry is applied through the domain service.
+   work), holds on them whose time has passed are ended, and the entry is
+   applied through the domain service — against what each account has
+   AVAILABLE, so held money cannot be spent.
 4. Persist everything together — journal entry, new balances and the
    operation record — or nothing.
 
@@ -30,6 +32,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from uuid import UUID
 
+from app.application.ledger.holds import expire_due_holds
 from app.application.ledger.ports import OperationAlreadyRecordedError, UnitOfWork
 from app.domain.ledger.exceptions import (
     AccountNotProvisionedError,
@@ -107,16 +110,21 @@ class PostJournalHandler:
             # A malformed request raises here and records nothing.
             entry = JournalEntry.post(command.operation_id, command.lines)
             references = {line.account for line in entry.lines}
-            accounts = uow.accounts.get_locked(references).values()
-            # The locks are held: stamp the entry NOW. Postings on one
-            # account are serialised by its row lock, so entries stamped at
-            # this point are ordered exactly as their movements were applied
-            # — and a statement (which follows posted_at) shows the balances
-            # the account really went through.
-            entry = entry.stamped(datetime.now(UTC))
+            locked = uow.accounts.get_locked(references)
+            # The locks are held: read the clock NOW and nowhere earlier.
+            # Postings on one account are serialised by its row lock, so
+            # entries stamped at this point are ordered exactly as their
+            # movements were applied — and a statement (which follows
+            # posted_at) shows the balances the account really went through.
+            now = datetime.now(UTC)
+            # Holds whose time has passed stop counting first, so the entry is
+            # checked against what each account really has AVAILABLE (money
+            # held by active reservations is not this posting's to take).
+            accounts, _ = expire_due_holds(uow, locked, now)
+            entry = entry.stamped(now)
 
             try:
-                applied = apply_entry(entry, accounts)
+                applied = apply_entry(entry, accounts.values())
             except _REFUSED_BY_ACCOUNT_STATE as error:
                 operation = PostingOperation.rejected(
                     command.operation_id,

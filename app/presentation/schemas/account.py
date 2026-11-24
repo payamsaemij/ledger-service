@@ -5,7 +5,8 @@ Amounts are integers in minor units of the stated currency (Rials for
 posted — what it does to the account follows the account's
 ``normal_balance`` (a DEBIT lowers a credit-normal account, a credit-normal
 one is raised by a CREDIT). ``balance_after`` makes the effect explicit on
-every statement line.
+every statement line. An account's ``available_balance`` is its ``balance``
+minus its ``reserved``.
 """
 
 from datetime import UTC, datetime
@@ -27,17 +28,21 @@ class AccountRead(BaseModel):
     normal_balance: Direction
     currency: Currency
     balance: int
+    #: The part of the balance held by active reservations.
+    reserved: int
     available_balance: int
     status: LedgerAccountStatus
     bank_account_id: UUID | None
 
 
 class BalanceRead(BaseModel):
-    """What an account holds at the moment of the read."""
+    """An account's ledger balance, what holds keep, and what is available."""
 
     account_reference: str
     currency: Currency
     balance: int
+    #: The part of the balance held by active reservations.
+    reserved: int
     available_balance: int
     status: LedgerAccountStatus
 
@@ -88,6 +93,7 @@ def to_account_read(account) -> AccountRead:
         normal_balance=account.normal_balance,
         currency=account.currency,
         balance=account.balance.amount,
+        reserved=account.reserved.amount,
         available_balance=account.available_balance.amount,
         status=account.status,
         bank_account_id=account.bank_account_id,

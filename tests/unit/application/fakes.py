@@ -1,14 +1,16 @@
 """In-memory ports for use-case unit tests.
 
-Honours the same contracts the PostgreSQL implementation will (Issues 7
-and 8): one transaction per ``with`` block, every write staged and
-applied together at commit, rollback discarding exactly the staged
-writes, and operation-id uniqueness enforced at commit.
+Honours the same contracts as the PostgreSQL implementation (Issues 7-10):
+one transaction per ``with`` block, every write staged and applied together
+at commit, rollback discarding exactly the staged writes, a transaction
+seeing its own staged writes when it reads, and operation-id uniqueness
+enforced at commit.
 """
 
 from collections import defaultdict
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
+from datetime import datetime
 from uuid import UUID
 
 from app.application.ledger.ports import OperationAlreadyRecordedError
@@ -20,6 +22,8 @@ from app.domain.ledger import (
     LedgerAccount,
     OperationId,
     PostingOperation,
+    Reservation,
+    ReservationChange,
     StatementKey,
     StatementLine,
     StatementSlice,
@@ -37,6 +41,8 @@ class InMemoryStore:
         self.accounts: dict[AccountReference, LedgerAccount] = {}
         self.entries: dict[UUID, JournalEntry] = {}
         self.operations: dict[OperationId, PostingOperation] = {}
+        self.reservations: dict[UUID, Reservation] = {}
+        self.history: list[ReservationChange] = []
         #: Runs at the start of every commit: the hook through which tests
         #: simulate a concurrent transaction that wins the race.
         self.before_commit: Callable[[], None] | None = None
@@ -52,6 +58,10 @@ class InMemoryUnitOfWork:
         self.accounts = _Accounts(store, self._stage)
         self.journal = _Journal(store, self._stage)
         self.operations = _Operations(store, self._stage)
+        #: Reservations written by the OPEN transaction: reads see them, as
+        #: they would in PostgreSQL; rollback drops them.
+        self._pending_reservations: dict[UUID, Reservation] = {}
+        self.reservations = _Reservations(store, self._stage, self._pending_reservations)
 
     def __enter__(self):
         self.rollback()
@@ -72,6 +82,15 @@ class InMemoryUnitOfWork:
                 raise OperationAlreadyRecordedError(
                     f"operation {operation.operation_id} is already recorded"
                 )
+        placed = self._store.reservations
+        for reservation in self._pending_reservations.values():
+            if reservation.reservation_id in placed:
+                continue  # a change to a hold that already exists
+            if reservation.operation_id in {hold.operation_id for hold in placed.values()}:
+                self.rollback()
+                raise OperationAlreadyRecordedError(
+                    f"operation {reservation.operation_id} is already recorded"
+                )
         for write in self._staged:
             write()
         self.rollback()
@@ -79,6 +98,7 @@ class InMemoryUnitOfWork:
     def rollback(self) -> None:
         self._staged.clear()
         self._staged_operations.clear()
+        self._pending_reservations.clear()
 
     def _stage(
         self, write: Callable[[], None], operation: PostingOperation | None = None
@@ -188,6 +208,84 @@ class _Journal:
             lines=page,
             balance_after={line.entry_id: balance_after_entry_of(line) for line in page},
         )
+
+
+class _Reservations:
+    def __init__(
+        self,
+        store: InMemoryStore,
+        stage: Callable[..., None],
+        pending: dict[UUID, Reservation],
+    ) -> None:
+        self._store = store
+        self._stage = stage
+        self._pending = pending
+
+    def _visible(self) -> dict[UUID, Reservation]:
+        # Committed rows overlaid with this transaction's own writes.
+        return {**self._store.reservations, **self._pending}
+
+    def _put(self, reservation: Reservation) -> None:
+        self._stage(
+            lambda: self._store.reservations.__setitem__(
+                reservation.reservation_id, reservation
+            )
+        )
+        self._pending[reservation.reservation_id] = reservation
+
+    def add(self, reservation: Reservation) -> None:
+        self._put(reservation)
+
+    def save(self, reservation: Reservation) -> None:
+        self._put(reservation)
+
+    def get(self, reservation_id: UUID) -> Reservation | None:
+        return self._visible().get(reservation_id)
+
+    def account_of(self, reservation_id: UUID) -> AccountReference | None:
+        reservation = self._visible().get(reservation_id)
+        return None if reservation is None else reservation.account
+
+    def get_by_operation(self, operation_id: OperationId) -> Reservation | None:
+        return next(
+            (
+                reservation
+                for reservation in self._visible().values()
+                if reservation.operation_id == operation_id
+            ),
+            None,
+        )
+
+    def due_on(
+        self, account: AccountReference, *, now: datetime
+    ) -> tuple[Reservation, ...]:
+        return tuple(
+            reservation
+            for _, reservation in sorted(self._visible().items())
+            if reservation.account == account
+            and reservation.is_active
+            and reservation.expires_at <= now
+        )
+
+    def accounts_with_due(self, *, now: datetime) -> tuple[AccountReference, ...]:
+        return tuple(
+            dict.fromkeys(
+                reservation.account
+                for reservation in self._visible().values()
+                if reservation.is_active and reservation.expires_at <= now
+            )
+        )
+
+    def held_amounts(self) -> dict[AccountReference, int]:
+        # The reference definition: the domain's ACTIVE holds, summed.
+        totals: dict[AccountReference, int] = defaultdict(int)
+        for reservation in self._visible().values():
+            if reservation.is_active:
+                totals[reservation.account] += reservation.amount.amount
+        return dict(totals)
+
+    def record(self, change: ReservationChange) -> None:
+        self._stage(lambda: self._store.history.append(change))
 
 
 class _Operations:
