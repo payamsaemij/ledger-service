@@ -8,11 +8,11 @@ queries other services and operators read; nothing in this router writes.
 from fastapi import APIRouter, Depends, Query
 
 from app.application.ledger.ports import UnitOfWork
-from app.application.ledger.queries import (
+from app.application.ledger.queries.get_account import GetAccountHandler
+from app.application.ledger.queries.get_balance import GetBalanceHandler
+from app.application.ledger.queries.get_statement import (
     STATEMENT_DEFAULT_LIMIT,
     STATEMENT_MAX_LIMIT,
-    GetAccountHandler,
-    GetBalanceHandler,
     GetStatementHandler,
 )
 from app.presentation.deps import (

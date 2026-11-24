@@ -10,7 +10,7 @@ from collections.abc import Callable
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
-from app.application.ledger.queries import InvalidStatementCursorError
+from app.application.ledger.exceptions import InvalidStatementCursorError
 from app.domain.ledger import (
     AccountNotProvisionedError,
     JournalError,

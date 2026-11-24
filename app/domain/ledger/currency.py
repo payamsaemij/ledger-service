@@ -1,5 +1,6 @@
-from enum import Enum
+"""Compatibility import: ``Currency`` lives in ``value_objects``, where the
+domain's value objects were grouped by topic."""
 
+from app.domain.ledger.value_objects.currency import Currency
 
-class Currency(str, Enum):
-    IRR = "IRR"
+__all__ = ["Currency"]

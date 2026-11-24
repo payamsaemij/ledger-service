@@ -208,7 +208,7 @@ def test_the_entry_is_stamped_once_the_account_locks_are_held(
     """
     import datetime as clock
 
-    from app.application.ledger import post_journal
+    from app.application.ledger.commands import post_journal
 
     applied_at = clock.datetime(2026, 1, 1, 12, 0, 5, tzinfo=clock.UTC)
     locks_held = False

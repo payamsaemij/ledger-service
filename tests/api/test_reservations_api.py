@@ -27,11 +27,11 @@ from app.application.ledger.reservations import (
 from app.domain.ledger import AccountReference, Direction, Money, OperationId
 from app.domain.ledger.currency import Currency
 from app.main import create_app
-from tests.api.conftest import AUTH, SUITE_SETTINGS
-from tests.integration.helpers import ALICE, BOB, CASH, FEE, line, open_world, operation
+from tests.api.conftest import SUITE_SETTINGS
+from tests.support.api import ACCOUNTS, AUTH, RESERVATIONS
+from tests.support.ledger import ALICE, BOB, CASH, FEE, line, operation
+from tests.support.world import open_world
 
-ACCOUNTS = "/api/v1/accounts"
-RESERVATIONS = "/api/v1/reservations"
 IN_AN_HOUR = datetime.now(UTC) + timedelta(hours=1)
 
 

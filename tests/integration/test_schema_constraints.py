@@ -16,7 +16,8 @@ from sqlalchemy.exc import IntegrityError, ProgrammingError
 
 from app.domain.ledger import Direction, LedgerAccountStatus, RejectionReason
 from app.infrastructure.db.models import Base
-from tests.integration.helpers import ALICE, BOB, count, operation
+from tests.support.database import count
+from tests.support.ledger import ALICE, BOB, operation
 
 _INSERT_ACCOUNT = (
     "INSERT INTO ledger_accounts (reference, control_code, normal_balance, currency,"

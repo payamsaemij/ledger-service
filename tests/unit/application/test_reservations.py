@@ -556,7 +556,7 @@ class TestExpirySweep:
                 raise RuntimeError("database connection lost")
             return _uow(world)
 
-        with caplog.at_level(logging.ERROR, logger="app.application.ledger.reservations"):
+        with caplog.at_level(logging.ERROR, logger="app.application.ledger.maintenance.expire_reservations"):
             expired = ExpireReservationsHandler(failing_once).handle(now=AN_HOUR_LATER)
 
         assert len(expired) == 1  # the other account's hold was still ended
@@ -564,7 +564,7 @@ class TestExpirySweep:
 
 
 def test_the_sweep_loop_runs_a_pass_every_interval_and_survives_a_failure(monkeypatch) -> None:
-    from app.application.ledger import reservations as module
+    from app.application.ledger.maintenance import expire_reservations as module
 
     passes, sleeps = [], []
 
@@ -593,7 +593,7 @@ def test_stopping_the_sweep_lets_the_pass_in_flight_finish() -> None:
     """The pass runs on a thread that cannot be interrupted, and it must not
     go on working after the application has disposed its engine: on
     shutdown the loop waits for it before it stops."""
-    from app.application.ledger import reservations as module
+    from app.application.ledger.maintenance import expire_reservations as module
 
     started, may_finish = threading.Event(), threading.Event()
 

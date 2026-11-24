@@ -11,9 +11,9 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
 
-from app.application.ledger.post_journal import PostingVerdict
+from app.application.ledger.commands.post_journal import PostingVerdict
 from app.domain.ledger import Direction, Reservation, ReservationStatus
-from app.domain.ledger.currency import Currency
+from app.domain.ledger.value_objects.currency import Currency
 
 #: The same shape rule as an operation id: the caller mints it.
 _OPERATION_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9:_-]{0,127}$"

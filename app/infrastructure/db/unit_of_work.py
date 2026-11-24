@@ -20,11 +20,8 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.orm.exc import StaleDataError
 
-from app.application.ledger.ports import (
-    ConcurrentUpdateError,
-    OperationAlreadyRecordedError,
-    UnitOfWork,
-)
+from app.application.ledger.exceptions import ConcurrentUpdateError, OperationAlreadyRecordedError
+from app.application.ledger.ports import UnitOfWork
 from app.infrastructure.db.repositories import (
     SqlAlchemyJournalEntryRepository,
     SqlAlchemyLedgerAccountRepository,

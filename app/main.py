@@ -1,44 +1,23 @@
+"""The application's entry point (``app.main:app``): lifespan and wiring."""
+
 import asyncio
-import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
-from uuid import uuid4
 
 from fastapi import FastAPI
 from sqlalchemy import text
-from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
-from starlette.requests import Request
-from starlette.responses import Response
 
-from app.application.ledger.reservations import ExpireReservationsHandler, run_reservation_sweep
+from app.application.ledger.maintenance.expire_reservations import (
+    ExpireReservationsHandler,
+    run_reservation_sweep,
+)
 from app.infrastructure.config import Settings
 from app.infrastructure.db.engine import create_db_engine, create_session_factory
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
-from app.infrastructure.http.correlation import request_id_var
 from app.presentation.api.router import api_router
 from app.presentation.api.v1 import health
 from app.presentation.error_handlers import register_exception_handlers
-
-_REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9@._-]{8,128}$")
-
-
-class RequestIDMiddleware(BaseHTTPMiddleware):
-    """Echo a well-formed incoming X-Request-ID or mint a new one.
-
-    The id lands in the request-id contextvar (so future outbound adapters
-    forward it, CONTRACT-D D1) and is returned to the caller for tracing.
-    """
-
-    async def dispatch(
-        self, request: Request, call_next: RequestResponseEndpoint
-    ) -> Response:
-        incoming = request.headers.get("x-request-id", "")
-        request_id = incoming if _REQUEST_ID_PATTERN.fullmatch(incoming) else uuid4().hex
-        request.state.request_id = request_id
-        request_id_var.set(request_id)
-        response = await call_next(request)
-        response.headers["X-Request-ID"] = request_id
-        return response
+from app.presentation.middleware import RequestIDMiddleware
 
 
 @asynccontextmanager

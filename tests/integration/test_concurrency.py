@@ -19,17 +19,9 @@ from app.application.ledger.post_journal import (
     PostJournalHandler,
 )
 from app.domain.ledger import AccountReference, Direction
-from tests.integration.helpers import (
-    ALICE,
-    BOB,
-    FEE,
-    balance,
-    count,
-    line,
-    open_world,
-    operation,
-    transfer_lines,
-)
+from tests.support.database import balance, count
+from tests.support.ledger import ALICE, BOB, FEE, line, operation, transfer_lines
+from tests.support.world import open_world
 
 THREADS = 10
 

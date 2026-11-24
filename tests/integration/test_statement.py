@@ -30,7 +30,9 @@ from app.application.ledger.queries import (
 from app.domain.ledger import AccountNotProvisionedError, AccountReference, Direction
 from app.infrastructure.db.models.account import LedgerAccountModel
 from app.infrastructure.db.models.journal import JournalEntryModel, JournalLineModel
-from tests.integration.helpers import ALICE, BOB, CASH, balance, line, open_world, operation
+from tests.support.database import balance
+from tests.support.ledger import ALICE, BOB, CASH, line, operation
+from tests.support.world import open_world
 
 #: Alice's statement for the scenario above, newest first:
 #: (direction, amount, balance right after the line).

@@ -1,6 +1,6 @@
 """Request-id correlation (the platform's CONTRACT-D D1 seam).
 
-The middleware in ``app.main`` echoes-or-mints an ``X-Request-ID`` per
+The middleware in ``app.presentation.middleware`` echoes-or-mints an ``X-Request-ID`` per
 request and stores it in the contextvar below; future outbound HTTP
 adapters read it here and forward the header, so a trace can span
 services. Infrastructure-only on purpose — the domain never sees it.

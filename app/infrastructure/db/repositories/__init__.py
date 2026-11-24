@@ -1,0 +1,25 @@
+"""SQLAlchemy implementations of the ledger repositories.
+
+Each repository is bound to ONE session — the one its unit of work opened —
+so everything it stages joins that unit of work's transaction. Nothing here
+decides when to commit: that is the unit of work's job.
+
+One module per repository, plus ``sql`` for the expressions they share;
+this file re-exports the four repositories.
+"""
+
+from app.infrastructure.db.repositories.account import SqlAlchemyLedgerAccountRepository
+from app.infrastructure.db.repositories.journal import SqlAlchemyJournalEntryRepository
+from app.infrastructure.db.repositories.posting_operation import (
+    SqlAlchemyPostingOperationRepository,
+)
+from app.infrastructure.db.repositories.reservation import (
+    SqlAlchemyReservationRepository,
+)
+
+__all__ = [
+    "SqlAlchemyJournalEntryRepository",
+    "SqlAlchemyLedgerAccountRepository",
+    "SqlAlchemyPostingOperationRepository",
+    "SqlAlchemyReservationRepository",
+]
