@@ -46,8 +46,12 @@ Amounts are integers in Rials, times are UTC.
 | Endpoint | Returns |
 |---|---|
 | `GET /api/v1/accounts/{reference}` | the account: control account, normal balance, balance, status |
-| `GET /api/v1/accounts/{reference}/balance` | `balance` and `available_balance` |
+| `GET /api/v1/accounts/{reference}/balance` | `balance`, `reserved` and `available_balance` |
 | `GET /api/v1/accounts/{reference}/statement?limit=20&cursor=…` | one page of the statement, newest first |
+| `POST /api/v1/reservations` | a new hold (`201`), or the hold a repeated `operation_id` placed (`200`) |
+| `GET /api/v1/reservations/{reservation_id}` | the reservation and, if it ended, how |
+| `POST /api/v1/reservations/{reservation_id}/capture` | posts a journal entry that takes the held funds |
+| `POST /api/v1/reservations/{reservation_id}/release` | lifts the hold; nothing moves |
 
 The statement is paged with a cursor, not an offset: pass the page's
 `next_cursor` to read further back. Every line carries `balance_after`,
@@ -55,8 +59,35 @@ the balance after its whole journal entry, and the page carries
 `opening_balance` / `closing_balance` so it always adds up.
 `opening_balance` is `null` when the page ends in the middle of an entry.
 
-Status codes: `404` unknown account, `422` a reference that cannot be an
-account, a cursor this service did not issue, or a `limit` outside 1–100.
+### Reservations (holds)
+
+A hold keeps part of an account's balance out of reach without moving it:
+`available_balance` is `balance` minus `reserved`, and a posting may only
+decrease what is available. A hold ends in one of three ways:
+
+- **Capture.** The caller sends one balanced journal entry. The reserved
+  account's share of it must be a decrease of at most the held amount; the
+  rest of the hold is given back. All legs (destination, fee, ...) go in
+  that one entry and post together with the hold ending. A capture repeated
+  for the same reservation answers `200` with the first capture's outcome.
+- **Release.** The hold is lifted and nothing moves. The reason is kept.
+- **Expiry.** There is no endpoint. A hold reserves its funds until a
+  transaction ends it: every posting, new hold, capture or release first
+  ends the lapsed holds of the account it touches, and a periodic sweep
+  (`RESERVATION_SWEEP_INTERVAL_SECONDS`) covers the accounts nothing else
+  touches. Asking for a lapsed hold answers `EXPIRED`.
+
+Placing a hold is idempotent per `operation_id`. An account is never
+over-committed: holds and postings on one account are serialised by the
+account's row lock. Every change to a hold is written to an insert-only
+history table in the same transaction.
+
+Status codes: `404` unknown account or reservation; `409` a request
+repeated with other content, or a hold that already ended; `422` a
+well-formed request the ledger refuses (a reference that cannot be an
+account, a cursor this service did not issue, a `limit` outside 1–100, a
+hold larger than what is available, a capture entry that does not balance
+or takes more than was held).
 
 Interactive documentation: `/docs`.
 
@@ -72,8 +103,17 @@ Interactive documentation: `/docs`.
 - A statement page is one SQL statement: its lines and the balance after
   each of their entries come from a single snapshot, so a page never mixes
   state from before and after a posting.
-- `RebuildBalancesHandler` reports, and repairs, a balance projection that
-  drifted from the journal. It never changes the journal itself.
+- A hold (`Reservation`) moves no money: it only raises the account's
+  `reserved`, a projection of its ACTIVE reservations, changed in the same
+  transaction as the reservation and under the account's row lock. Every
+  decrease of an account is checked against `balance - reserved`, so held
+  money cannot be spent by anything else.
+- `RebuildBalancesHandler` reports, and repairs, a `balance` that drifted
+  from the journal or a `reserved` that drifted from the active
+  reservations. It never changes the journal or the reservations.
+- Foreign keys that a transaction satisfies with rows it creates itself are
+  `DEFERRABLE`: they are checked at commit, so the order of the statements
+  inside the transaction cannot decide whether it succeeds.
 
 ## Tests
 
@@ -83,8 +123,8 @@ uv run pytest tests/unit      # pure unit tests, no infrastructure needed
 ```
 
 The API and integration suites need the PostgreSQL provided by
-`banking-infra`. Each creates its own scratch database (`ledger_db_test`
-and `ledger_db_test_api`; override with `LEDGER_TEST_DB` and
+`banking-infra`. Each creates its own scratch database (`ledger_db_test_<pid>`
+and `ledger_db_test_api_<pid>`; override with `LEDGER_TEST_DB` and
 `LEDGER_TEST_DB_API`), migrates it and drops it again when the run
 finishes; the real `ledger_db` is never touched. The API suite runs the
 real application against its scratch database with a test-only service
