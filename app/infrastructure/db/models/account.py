@@ -25,10 +25,14 @@ class LedgerAccountModel(Base):
     """One financial account: its control link, its guarded balance, its state.
 
     ``balance`` is a PROJECTION kept in the same transaction as the journal
-    posting that moved it. The optimistic ``version`` column turns every
-    projection update into a compare-and-swap: SQLAlchemy adds
-    ``WHERE version = <seen>`` to the UPDATE and raises StaleDataError when
-    another transaction changed the row first.
+    posting that moved it; ``reserved`` is the projection of the account's
+    ACTIVE reservations (holds), kept in the same transaction as the
+    reservation that changed it. What the account may still use is
+    ``balance - reserved``, and that difference is what the floor guards.
+    The optimistic ``version`` column turns every projection update into a
+    compare-and-swap: SQLAlchemy adds ``WHERE version = <seen>`` to the
+    UPDATE and raises StaleDataError when another transaction changed the
+    row first.
     """
 
     __tablename__ = "ledger_accounts"
@@ -36,7 +40,10 @@ class LedgerAccountModel(Base):
         CheckConstraint("normal_balance IN ('DEBIT', 'CREDIT')", name="normal_balance_values"),
         CheckConstraint(f"status IN ({ACCOUNT_STATUS_VALUES})", name="status_values"),
         CheckConstraint("min_balance >= 0", name="min_balance_non_negative"),
-        CheckConstraint("balance >= min_balance", name="balance_above_floor"),
+        CheckConstraint("reserved >= 0", name="reserved_non_negative"),
+        # Held money is not spendable: what a posting or a new hold leaves
+        # AVAILABLE must stay above the floor.
+        CheckConstraint("balance - reserved >= min_balance", name="balance_above_floor"),
     )
 
     reference: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -44,6 +51,7 @@ class LedgerAccountModel(Base):
     normal_balance: Mapped[str] = mapped_column(String(6))
     currency: Mapped[str] = mapped_column(CHAR(3), server_default="IRR")
     balance: Mapped[int] = mapped_column(BigInteger)
+    reserved: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
     min_balance: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
     # Longest status value is "SUSPENDED" (9 characters).
     status: Mapped[str] = mapped_column(String(16))

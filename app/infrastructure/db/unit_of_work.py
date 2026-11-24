@@ -29,12 +29,17 @@ from app.infrastructure.db.repositories import (
     SqlAlchemyJournalEntryRepository,
     SqlAlchemyLedgerAccountRepository,
     SqlAlchemyPostingOperationRepository,
+    SqlAlchemyReservationRepository,
 )
 
-#: The two constraints that can only fire because another transaction already
-#: recorded this operation id (as posted or as rejected).
+#: The constraints that can only fire because another transaction already
+#: recorded this operation id (a posting, a rejection, or a placed hold).
 _ALREADY_RECORDED_CONSTRAINTS = frozenset(
-    {"uq_journal_entries_operation_id", "pk_posting_operations"}
+    {
+        "uq_journal_entries_operation_id",
+        "pk_posting_operations",
+        "uq_reservations_operation_id",
+    }
 )
 
 
@@ -54,6 +59,7 @@ class SqlAlchemyUnitOfWork(UnitOfWork):
         self.accounts = SqlAlchemyLedgerAccountRepository(self._session)
         self.journal = SqlAlchemyJournalEntryRepository(self._session)
         self.operations = SqlAlchemyPostingOperationRepository(self._session)
+        self.reservations = SqlAlchemyReservationRepository(self._session)
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:

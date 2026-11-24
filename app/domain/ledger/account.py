@@ -21,14 +21,27 @@ truth: an account always opens at zero, money can only arrive through a
 journal entry, and every balance is therefore the net of the account's
 lines — rebuildable at any time (Issue 8).
 
+Holds (Issue 10): ``reserved`` is the part of the balance that ACTIVE
+reservations keep out of reach. A hold moves no money, so it never touches
+the journal or the balance; it only raises ``reserved``. What an account
+may still use is its AVAILABLE balance, ``balance - reserved`` — and that,
+not the balance, is what every decrease is checked against: held money
+cannot be spent by another posting. ``reserved`` is a projection too, of
+the account's ACTIVE reservations, and changes only in the same
+transaction as the reservation that caused it, under the account's row
+lock — so ``balance - reserved`` never falls below the floor.
+
 v1 policies (documented deliberately):
-- balances never go negative: min_balance >= 0 and decreases are
-  floor-guarded. Overdraft accounts need a signed-money model — deferred.
+- available balances never go negative: min_balance >= 0 and every
+  decrease (a posting, a new hold) is floor-guarded against what is
+  available. Overdraft accounts need a signed-money model — deferred.
 - balances change ONLY through journal postings (``apply_lines``, driven
   by the posting use case under row locks) or a rebuild from the journal
-  (``reproject``); never directly.
-- only ACTIVE accounts accept lines; closing requires a zero balance —
-  money must never strand in a closed account.
+  (``reproject``); ``reserved`` only through ``reserve``/``unreserve``
+  (driven by the reservation use cases under the same locks); never
+  directly.
+- only ACTIVE accounts accept lines or new holds; closing requires a zero
+  balance — money must never strand in a closed account.
 """
 
 from collections.abc import Iterable
@@ -46,6 +59,7 @@ from app.domain.ledger.exceptions import (
     AccountError,
     FloorBreachError,
     InactiveAccountError,
+    InsufficientAvailableBalanceError,
     InvalidAccountTransitionError,
     NonZeroBalanceCloseError,
 )
@@ -81,6 +95,8 @@ class LedgerAccount:
     normal_balance: Direction
     currency: Currency
     balance: Money
+    #: The part of the balance held by ACTIVE reservations (never above it).
+    reserved: Money
     min_balance: Money
     status: LedgerAccountStatus = LedgerAccountStatus.ACTIVE
     #: Opaque Account Service bank-account id — a traced value, never a key.
@@ -91,10 +107,14 @@ class LedgerAccount:
             raise AccountCurrencyMismatchError(str(self.reference))
         if self.min_balance.currency is not self.currency:
             raise AccountCurrencyMismatchError(str(self.reference))
-        if self.balance.amount < self.min_balance.amount:
-            raise FloorBreachError(
-                str(self.reference), self.balance.amount, self.min_balance.amount
+        if self.reserved.currency is not self.currency:
+            raise AccountCurrencyMismatchError(str(self.reference))
+        if self.reserved.amount > self.balance.amount:
+            raise AccountError(
+                f"account {str(self.reference)!r} reserves {self.reserved.amount},"
+                f" more than its balance of {self.balance.amount}"
             )
+        self._require_above_floor(self.balance.amount - self.reserved.amount)
 
     @classmethod
     def provision(
@@ -121,14 +141,15 @@ class LedgerAccount:
             normal_balance=control.classification.normal_balance,
             currency=currency,
             balance=Money.zero(currency),
+            reserved=Money.zero(currency),
             min_balance=min_balance or Money.zero(currency),
             bank_account_id=bank_account_id,
         )
 
     @property
     def available_balance(self) -> Money:
-        """v1: identical to balance; reservations arrive in Issue 10."""
-        return self.balance
+        """What the account may still use: its balance minus what holds keep."""
+        return self.balance.subtract(self.reserved)
 
     # -- balance movements (journal posting only) ---------------------------
 
@@ -137,8 +158,10 @@ class LedgerAccount:
 
         An entry is atomic, so only the account's net movement matters: a
         debit and a credit on the same account inside one entry never
-        produce an intermediate balance. Returns the account in its new
-        state; raises without changing anything when refused.
+        produce an intermediate balance. A decrease is checked against the
+        AVAILABLE balance: money held by reservations is not the posting's
+        to take. Returns the account in its new state; raises without
+        changing anything when refused.
         """
         if self.status is not LedgerAccountStatus.ACTIVE:
             raise InactiveAccountError(str(self.reference), self.status.value)
@@ -147,22 +170,60 @@ class LedgerAccount:
         if net == 0:
             return self
         resulting = self.balance.amount + net
-        if resulting < self.min_balance.amount:
-            raise FloorBreachError(str(self.reference), resulting, self.min_balance.amount)
+        self._require_above_floor(resulting - self.reserved.amount)
         return replace(self, balance=Money(resulting, self.currency))
 
-    def reproject(self, balance: Money) -> Self:
-        """Set the balance to what the journal says it must be (rebuild only).
+    def reproject(self, balance: Money, reserved: Money | None = None) -> Self:
+        """Set the projections to what their sources say they must be.
 
-        Called by the rebuild use case with the net of the account's lines.
-        The same floor applies as to a posting: a journal that adds up to
-        an impossible balance is reported, never silently projected.
+        Called by the rebuild use case with the net of the account's lines
+        and the sum of its ACTIVE reservations. The same floor applies as to
+        a posting: a journal that adds up to an impossible balance is
+        reported, never silently projected.
         """
         if balance.currency is not self.currency:
             raise AccountCurrencyMismatchError(str(self.reference))
-        if balance.amount < self.min_balance.amount:
-            raise FloorBreachError(str(self.reference), balance.amount, self.min_balance.amount)
-        return replace(self, balance=balance)
+        held = self.reserved if reserved is None else reserved
+        if held.currency is not self.currency:
+            raise AccountCurrencyMismatchError(str(self.reference))
+        self._require_above_floor(balance.amount - held.amount)
+        return replace(self, balance=balance, reserved=held)
+
+    # -- holds (reservation use cases only, under the account's row lock) ----
+
+    def reserve(self, amount: Money) -> Self:
+        """Hold ``amount`` of the balance so nothing else can use it.
+
+        Raises when the hold would leave the account with less AVAILABLE
+        than its floor; nothing changes then.
+        """
+        if self.status is not LedgerAccountStatus.ACTIVE:
+            raise InactiveAccountError(str(self.reference), self.status.value)
+        if amount.currency is not self.currency:
+            raise AccountCurrencyMismatchError(str(self.reference))
+        if not amount.is_positive():
+            raise AccountError("a reservation must hold a positive amount")
+        available = self.balance.amount - self.reserved.amount
+        if available - amount.amount < self.min_balance.amount:
+            raise InsufficientAvailableBalanceError(
+                str(self.reference), available, amount.amount, self.min_balance.amount
+            )
+        return replace(self, reserved=self.reserved.add(amount))
+
+    def unreserve(self, amount: Money) -> Self:
+        """Give ``amount`` back: the reservation that held it has ended."""
+        if amount.currency is not self.currency:
+            raise AccountCurrencyMismatchError(str(self.reference))
+        if amount.amount > self.reserved.amount:
+            raise AccountError(
+                f"account {str(self.reference)!r} holds {self.reserved.amount};"
+                f" {amount.amount} cannot be released"
+            )
+        return replace(self, reserved=self.reserved.subtract(amount))
+
+    def _require_above_floor(self, available: int) -> None:
+        if available < self.min_balance.amount:
+            raise FloorBreachError(str(self.reference), available, self.min_balance.amount)
 
     def _require_own(self, line: JournalLine) -> JournalLine:
         if line.account != self.reference:

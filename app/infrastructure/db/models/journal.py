@@ -70,6 +70,10 @@ class JournalLineModel(Base):
             ["journal_entries.entry_id", "journal_entries.posted_at"],
             name="fk_journal_lines_journal_entries_entry_id",
             ondelete="RESTRICT",
+            # Checked at COMMIT: a posting writes the entry and its lines in
+            # one transaction, so the order of the statements cannot matter.
+            deferrable=True,
+            initially="DEFERRED",
         ),
         # An account's statement (Issue 9): a page is a range of this index,
         # read newest first — its cost grows with how far back the reader
