@@ -9,13 +9,13 @@ from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
-from app.domain.ledger.account import LedgerAccount
-from app.domain.ledger.account_reference import AccountReference
-from app.domain.ledger.journal import JournalEntry
-from app.domain.ledger.operation_id import OperationId
-from app.domain.ledger.posting_operation import PostingOperation
-from app.domain.ledger.reservation import Reservation, ReservationChange
-from app.domain.ledger.statement import StatementKey, StatementSlice
+from app.domain.ledger.accounts.account import LedgerAccount
+from app.domain.ledger.journal.journal import JournalEntry
+from app.domain.ledger.journal.posting_operation import PostingOperation
+from app.domain.ledger.journal.statement import StatementKey, StatementSlice
+from app.domain.ledger.reservations.reservation import Reservation, ReservationChange
+from app.domain.ledger.value_objects.account_reference import AccountReference
+from app.domain.ledger.value_objects.operation_id import OperationId
 
 
 class JournalEntryRepository(Protocol):

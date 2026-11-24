@@ -12,16 +12,20 @@ from uuid import UUID
 from sqlalchemy import BigInteger, ColumnElement, and_, case, func, or_, select, true
 from sqlalchemy.orm import Session
 
-from app.domain.ledger.account import LedgerAccount
-from app.domain.ledger.account_reference import AccountReference
-from app.domain.ledger.currency import Currency
-from app.domain.ledger.direction import Direction
-from app.domain.ledger.journal import JournalEntry
-from app.domain.ledger.money import Money
-from app.domain.ledger.operation_id import OperationId
-from app.domain.ledger.posting_operation import PostingOperation
-from app.domain.ledger.reservation import Reservation, ReservationChange, ReservationStatus
-from app.domain.ledger.statement import StatementKey, StatementLine, StatementSlice
+from app.domain.ledger.accounts.account import LedgerAccount
+from app.domain.ledger.journal.journal import JournalEntry
+from app.domain.ledger.journal.posting_operation import PostingOperation
+from app.domain.ledger.journal.statement import StatementKey, StatementLine, StatementSlice
+from app.domain.ledger.reservations.reservation import (
+    Reservation,
+    ReservationChange,
+    ReservationStatus,
+)
+from app.domain.ledger.value_objects.account_reference import AccountReference
+from app.domain.ledger.value_objects.currency import Currency
+from app.domain.ledger.value_objects.direction import Direction
+from app.domain.ledger.value_objects.money import Money
+from app.domain.ledger.value_objects.operation_id import OperationId
 from app.infrastructure.db.mappers import (
     account_from_model,
     account_to_model,

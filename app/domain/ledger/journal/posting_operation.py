@@ -24,8 +24,8 @@ from app.domain.ledger.exceptions import (
     OperationRequestMismatchError,
     PostingOperationError,
 )
-from app.domain.ledger.fingerprint import RequestFingerprint
-from app.domain.ledger.operation_id import OperationId
+from app.domain.ledger.journal.fingerprint import RequestFingerprint
+from app.domain.ledger.value_objects.operation_id import OperationId
 
 
 class RejectionReason(str, Enum):

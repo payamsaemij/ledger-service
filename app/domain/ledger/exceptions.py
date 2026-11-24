@@ -4,8 +4,8 @@ All inherit ValueError-family: constructing an invalid journal entry is a
 caller input problem, not an infrastructure failure.
 """
 
-from app.domain.ledger.currency import Currency
-from app.domain.ledger.money import Money
+from app.domain.ledger.value_objects.currency import Currency
+from app.domain.ledger.value_objects.money import Money
 
 
 class JournalError(ValueError):

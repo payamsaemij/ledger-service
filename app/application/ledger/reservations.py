@@ -1,6 +1,6 @@
 """Reservation use cases — holds on part of an account's balance (Issue 10).
 
-What a hold is lives in the domain (``app.domain.ledger.reservation``);
+What a hold is lives in the domain (``app.domain.ledger.reservations.reservation``);
 this module is the transactional work around it. One transaction per call,
 and one rule for all of them:
 

@@ -15,7 +15,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from app.domain.ledger import Direction, LedgerAccountStatus
-from app.domain.ledger.currency import Currency
+from app.domain.ledger.value_objects.currency import Currency
 
 
 class AccountRead(BaseModel):

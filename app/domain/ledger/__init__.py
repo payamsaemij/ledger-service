@@ -1,13 +1,25 @@
-"""The ledger bounded context: value objects, the journal and account
-aggregates, the chart of accounts, the posting rules and their errors.
+"""The ledger bounded context, and the names the other layers import.
+
+Four packages, grouped by topic; this file re-exports their public names.
+- ``value_objects``: currency, direction, money, operation ids and account
+  references. The leaf of the domain: it imports nothing from the other three.
+- ``journal``: entries and their lines, applying an entry to accounts, the
+  balance projection, the posting operation and its request fingerprint, and
+  the statement read model.
+- ``accounts``: the account aggregate and the chart of accounts.
+- ``reservations``: the reservation (hold) aggregate.
+
+Two rules span two packages, so two pairs depend on each other: an entry is
+applied to accounts (``journal`` and ``accounts``), and request fingerprints
+are shared by posting operations and reservations (``journal`` and
+``reservations``). No module ever imports one that imports it back.
 
 Zero imports from outside the standard library: the domain stays pure so
 its rules stay testable without FastAPI, SQLAlchemy or a database.
 """
 
-from app.domain.ledger.account import LedgerAccount, LedgerAccountStatus
-from app.domain.ledger.account_reference import AccountReference
-from app.domain.ledger.chart import (
+from app.domain.ledger.accounts.account import LedgerAccount, LedgerAccountStatus
+from app.domain.ledger.accounts.chart import (
     CASH_CONTROL,
     CUSTOMER_DEPOSITS_CONTROL,
     EXTERNAL_RAIL_CONTROL,
@@ -17,9 +29,7 @@ from app.domain.ledger.chart import (
     ChartOfAccounts,
     default_chart,
 )
-from app.domain.ledger.classification import AccountClassification
-from app.domain.ledger.currency import Currency
-from app.domain.ledger.direction import Direction
+from app.domain.ledger.accounts.classification import AccountClassification
 from app.domain.ledger.exceptions import (
     AccountCurrencyMismatchError,
     AccountError,
@@ -48,25 +58,28 @@ from app.domain.ledger.exceptions import (
     UnknownChartAccountError,
     ZeroAmountLineError,
 )
-from app.domain.ledger.fingerprint import RequestFingerprint
-from app.domain.ledger.journal import JournalEntry, JournalLine
-from app.domain.ledger.money import Money
-from app.domain.ledger.operation_id import OperationId
-from app.domain.ledger.posting import AppliedPosting, apply_entry
-from app.domain.ledger.posting_operation import PostingOperation, RejectionReason
-from app.domain.ledger.projection import net_movement
+from app.domain.ledger.journal.fingerprint import RequestFingerprint
+from app.domain.ledger.journal.journal import JournalEntry, JournalLine
+from app.domain.ledger.journal.posting import AppliedPosting, apply_entry
+from app.domain.ledger.journal.posting_operation import PostingOperation, RejectionReason
+from app.domain.ledger.journal.projection import net_movement
+from app.domain.ledger.journal.statement import StatementKey, StatementLine, StatementSlice
 from app.domain.ledger.repository import (
     JournalEntryRepository,
     LedgerAccountRepository,
     PostingOperationRepository,
     ReservationRepository,
 )
-from app.domain.ledger.reservation import (
+from app.domain.ledger.reservations.reservation import (
     Reservation,
     ReservationChange,
     ReservationStatus,
 )
-from app.domain.ledger.statement import StatementKey, StatementLine, StatementSlice
+from app.domain.ledger.value_objects.account_reference import AccountReference
+from app.domain.ledger.value_objects.currency import Currency
+from app.domain.ledger.value_objects.direction import Direction
+from app.domain.ledger.value_objects.money import Money
+from app.domain.ledger.value_objects.operation_id import OperationId
 
 __all__ = [
     "AccountClassification",

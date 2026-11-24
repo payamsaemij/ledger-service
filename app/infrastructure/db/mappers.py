@@ -7,16 +7,20 @@ reading a row re-validates its invariants (an unbalanced entry could not
 even be loaded).
 """
 
-from app.domain.ledger.account import LedgerAccount, LedgerAccountStatus
-from app.domain.ledger.account_reference import AccountReference
-from app.domain.ledger.currency import Currency
-from app.domain.ledger.direction import Direction
-from app.domain.ledger.fingerprint import RequestFingerprint
-from app.domain.ledger.journal import JournalEntry, JournalLine
-from app.domain.ledger.money import Money
-from app.domain.ledger.operation_id import OperationId
-from app.domain.ledger.posting_operation import PostingOperation, RejectionReason
-from app.domain.ledger.reservation import Reservation, ReservationChange, ReservationStatus
+from app.domain.ledger.accounts.account import LedgerAccount, LedgerAccountStatus
+from app.domain.ledger.journal.fingerprint import RequestFingerprint
+from app.domain.ledger.journal.journal import JournalEntry, JournalLine
+from app.domain.ledger.journal.posting_operation import PostingOperation, RejectionReason
+from app.domain.ledger.reservations.reservation import (
+    Reservation,
+    ReservationChange,
+    ReservationStatus,
+)
+from app.domain.ledger.value_objects.account_reference import AccountReference
+from app.domain.ledger.value_objects.currency import Currency
+from app.domain.ledger.value_objects.direction import Direction
+from app.domain.ledger.value_objects.money import Money
+from app.domain.ledger.value_objects.operation_id import OperationId
 from app.infrastructure.db.models.account import LedgerAccountModel
 from app.infrastructure.db.models.journal import JournalEntryModel, JournalLineModel
 from app.infrastructure.db.models.posting_operation import PostingOperationModel

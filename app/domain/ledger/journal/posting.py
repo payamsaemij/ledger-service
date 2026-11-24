@@ -12,10 +12,10 @@ from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from app.domain.ledger.account import LedgerAccount
-from app.domain.ledger.account_reference import AccountReference
+from app.domain.ledger.accounts.account import LedgerAccount
 from app.domain.ledger.exceptions import AccountNotProvisionedError
-from app.domain.ledger.journal import JournalEntry, JournalLine
+from app.domain.ledger.journal.journal import JournalEntry, JournalLine
+from app.domain.ledger.value_objects.account_reference import AccountReference
 
 
 @dataclass(frozen=True, slots=True)

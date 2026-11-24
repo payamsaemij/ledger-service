@@ -8,7 +8,7 @@ is decided here — never by "debit means money out".
 
 from enum import Enum
 
-from app.domain.ledger.direction import Direction
+from app.domain.ledger.value_objects.direction import Direction
 
 
 class AccountClassification(str, Enum):

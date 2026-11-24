@@ -39,11 +39,11 @@ from app.domain.ledger.exceptions import (
     FloorBreachError,
     InactiveAccountError,
 )
-from app.domain.ledger.fingerprint import RequestFingerprint
-from app.domain.ledger.journal import JournalEntry, JournalLine
-from app.domain.ledger.operation_id import OperationId
-from app.domain.ledger.posting import apply_entry
-from app.domain.ledger.posting_operation import PostingOperation, RejectionReason
+from app.domain.ledger.journal.fingerprint import RequestFingerprint
+from app.domain.ledger.journal.journal import JournalEntry, JournalLine
+from app.domain.ledger.journal.posting import apply_entry
+from app.domain.ledger.journal.posting_operation import PostingOperation, RejectionReason
+from app.domain.ledger.value_objects.operation_id import OperationId
 
 
 class PostingVerdict(str, Enum):

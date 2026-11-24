@@ -13,16 +13,16 @@ from datetime import UTC, datetime
 from typing import Self
 from uuid import UUID
 
-from app.domain.ledger.account_reference import AccountReference
-from app.domain.ledger.direction import Direction
 from app.domain.ledger.exceptions import (
     MixedCurrencyJournalError,
     TooFewLinesError,
     UnbalancedJournalError,
     ZeroAmountLineError,
 )
-from app.domain.ledger.money import Money
-from app.domain.ledger.operation_id import OperationId
+from app.domain.ledger.value_objects.account_reference import AccountReference
+from app.domain.ledger.value_objects.direction import Direction
+from app.domain.ledger.value_objects.money import Money
+from app.domain.ledger.value_objects.operation_id import OperationId
 
 
 @dataclass(frozen=True, slots=True)

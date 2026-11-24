@@ -10,7 +10,7 @@ Rules (the no-float constraint, platform-wide):
 from dataclasses import dataclass
 from typing import Self
 
-from app.domain.ledger.currency import Currency
+from app.domain.ledger.value_objects.currency import Currency
 
 
 @dataclass(frozen=True, slots=True)

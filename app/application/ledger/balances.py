@@ -21,9 +21,9 @@ exist (below its floor), the rebuild fails loudly instead.
 from dataclasses import dataclass
 
 from app.application.ledger.ports import UnitOfWork
-from app.domain.ledger.account import LedgerAccount
-from app.domain.ledger.account_reference import AccountReference
-from app.domain.ledger.money import Money
+from app.domain.ledger.accounts.account import LedgerAccount
+from app.domain.ledger.value_objects.account_reference import AccountReference
+from app.domain.ledger.value_objects.money import Money
 
 
 @dataclass(frozen=True, slots=True)

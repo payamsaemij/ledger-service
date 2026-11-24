@@ -50,10 +50,7 @@ from enum import Enum
 from typing import Self
 from uuid import UUID
 
-from app.domain.ledger.account_reference import AccountReference
-from app.domain.ledger.chart import ChartOfAccounts
-from app.domain.ledger.currency import Currency
-from app.domain.ledger.direction import Direction
+from app.domain.ledger.accounts.chart import ChartOfAccounts
 from app.domain.ledger.exceptions import (
     AccountCurrencyMismatchError,
     AccountError,
@@ -63,9 +60,12 @@ from app.domain.ledger.exceptions import (
     InvalidAccountTransitionError,
     NonZeroBalanceCloseError,
 )
-from app.domain.ledger.journal import JournalLine
-from app.domain.ledger.money import Money
-from app.domain.ledger.projection import net_movement
+from app.domain.ledger.journal.journal import JournalLine
+from app.domain.ledger.journal.projection import net_movement
+from app.domain.ledger.value_objects.account_reference import AccountReference
+from app.domain.ledger.value_objects.currency import Currency
+from app.domain.ledger.value_objects.direction import Direction
+from app.domain.ledger.value_objects.money import Money
 
 
 class LedgerAccountStatus(str, Enum):

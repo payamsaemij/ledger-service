@@ -9,8 +9,8 @@ the postings were applied under.
 
 from collections.abc import Iterable
 
-from app.domain.ledger.direction import Direction
-from app.domain.ledger.journal import JournalLine
+from app.domain.ledger.journal.journal import JournalLine
+from app.domain.ledger.value_objects.direction import Direction
 
 
 def net_movement(normal_balance: Direction, lines: Iterable[JournalLine]) -> int:

@@ -3,14 +3,14 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Self
 
-from app.domain.ledger.account_reference import AccountReference
-from app.domain.ledger.classification import AccountClassification
+from app.domain.ledger.accounts.classification import AccountClassification
 from app.domain.ledger.exceptions import (
     ChartCycleError,
     ChartError,
     InactiveChartAccountError,
     UnknownChartAccountError,
 )
+from app.domain.ledger.value_objects.account_reference import AccountReference
 
 _CODE_PATTERN = re.compile(r"^[1-5]\d{3}$")
 

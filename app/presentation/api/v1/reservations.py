@@ -29,7 +29,7 @@ from app.domain.ledger import (
     Money,
     OperationId,
 )
-from app.domain.ledger.currency import Currency
+from app.domain.ledger.value_objects.currency import Currency
 from app.presentation.deps import get_uow, parse_account_reference, require_service_token
 from app.presentation.schemas.reservation import (
     CaptureRead,

@@ -10,10 +10,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
-from app.domain.ledger.account_reference import AccountReference
-from app.domain.ledger.direction import Direction
-from app.domain.ledger.money import Money
-from app.domain.ledger.operation_id import OperationId
+from app.domain.ledger.value_objects.account_reference import AccountReference
+from app.domain.ledger.value_objects.direction import Direction
+from app.domain.ledger.value_objects.money import Money
+from app.domain.ledger.value_objects.operation_id import OperationId
 
 #: Where a line sits in its account's statement: posting time, then the
 #: entry, then the position inside the entry. The order is total, so every

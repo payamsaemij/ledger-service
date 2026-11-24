@@ -14,10 +14,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Self
 
-from app.domain.ledger.account_reference import AccountReference
-from app.domain.ledger.currency import Currency
 from app.domain.ledger.exceptions import InvalidReservationError
-from app.domain.ledger.journal import JournalLine
+from app.domain.ledger.journal.journal import JournalLine
+from app.domain.ledger.value_objects.account_reference import AccountReference
+from app.domain.ledger.value_objects.currency import Currency
 
 
 @dataclass(frozen=True, slots=True)
