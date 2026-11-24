@@ -5,7 +5,7 @@ token (see ``app.presentation.deps.require_service_token``). These are
 queries other services and operators read; nothing in this router writes.
 """
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Query
 
 from app.application.ledger.ports import UnitOfWork
 from app.application.ledger.queries import (
@@ -15,8 +15,11 @@ from app.application.ledger.queries import (
     GetBalanceHandler,
     GetStatementHandler,
 )
-from app.domain.ledger import AccountReference
-from app.presentation.deps import get_uow, require_service_token
+from app.presentation.deps import (
+    get_uow,
+    parse_account_reference,
+    require_service_token,
+)
 from app.presentation.schemas.account import (
     AccountRead,
     BalanceRead,
@@ -32,23 +35,13 @@ router = APIRouter(
 )
 
 
-def _reference(reference: str) -> AccountReference:
-    """The path segment as an account reference (422 when it cannot be one)."""
-    try:
-        return AccountReference(reference)
-    except ValueError as error:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(error)
-        ) from error
-
-
 @router.get("/{account_reference}", response_model=AccountRead)
 def get_account(
     account_reference: str,
     uow: UnitOfWork = Depends(get_uow),
 ) -> AccountRead:
     """One account: its control account, its balance, its status."""
-    return to_account_read(GetAccountHandler(uow).handle(_reference(account_reference)))
+    return to_account_read(GetAccountHandler(uow).handle(parse_account_reference(account_reference)))
 
 
 @router.get("/{account_reference}/balance", response_model=BalanceRead)
@@ -56,12 +49,13 @@ def get_balance(
     account_reference: str,
     uow: UnitOfWork = Depends(get_uow),
 ) -> BalanceRead:
-    """An account's balance and available balance."""
-    balance = GetBalanceHandler(uow).handle(_reference(account_reference))
+    """An account's balance, what holds keep, and its available balance."""
+    balance = GetBalanceHandler(uow).handle(parse_account_reference(account_reference))
     return BalanceRead(
         account_reference=str(balance.account),
         currency=balance.currency,
         balance=balance.balance,
+        reserved=balance.reserved,
         available_balance=balance.available_balance,
         status=balance.status,
     )
@@ -84,7 +78,7 @@ def get_statement(
     new postings arrive: every line is shown exactly once across pages.
     """
     page = GetStatementHandler(uow).handle(
-        _reference(account_reference), limit, cursor=cursor
+        parse_account_reference(account_reference), limit, cursor=cursor
     )
     return StatementPageRead(
         account_reference=str(page.account),

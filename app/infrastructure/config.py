@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 SERVICE_TOKEN_MIN_LENGTH = 32
@@ -38,6 +38,13 @@ class Settings(BaseSettings):
     ledger_db_name: str = "ledger_db"
     ledger_db_user: str = "ledger_user"
     ledger_db_password: str
+
+    # --- Reservations (holds): the periodic expiry sweep ---
+    # Holds are also ended lazily by every write on their account; the sweep
+    # exists for accounts nothing else touches. Gates the lifespan task
+    # (tests and CI can run without it).
+    reservation_sweep_enabled: bool = True
+    reservation_sweep_interval_seconds: float = Field(default=30.0, gt=0)
 
     # --- Service-to-service authentication (v1 shared token) ---
     # Presented by internal callers (Transfer) as the X-Service-Token

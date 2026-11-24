@@ -11,13 +11,30 @@ from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
 from app.application.ledger.queries import InvalidStatementCursorError
-from app.domain.ledger import AccountNotProvisionedError
+from app.domain.ledger import (
+    AccountNotProvisionedError,
+    JournalError,
+    OperationRequestMismatchError,
+    ReservationNotActiveError,
+    ReservationNotFoundError,
+)
 
-#: (error class, HTTP status): an account that does not exist, and a cursor
-#: this service never issued.
+#: (error class, HTTP status). A lookup walks the error's class hierarchy, so
+#: a specific class wins over the general one at the end.
 _MAPPINGS: tuple[tuple[type[Exception], int], ...] = (
+    # What was asked about does not exist.
     (AccountNotProvisionedError, status.HTTP_404_NOT_FOUND),
+    (ReservationNotFoundError, status.HTTP_404_NOT_FOUND),
+    # It exists, but this request can no longer be applied to it.
+    (ReservationNotActiveError, status.HTTP_409_CONFLICT),
+    (OperationRequestMismatchError, status.HTTP_409_CONFLICT),
+    # A cursor this service never issued (an application-layer error).
     (InvalidStatementCursorError, status.HTTP_422_UNPROCESSABLE_CONTENT),
+    # Any other rule the ledger enforces — a well-formed request it refuses:
+    # a hold beyond the available balance, a
+    # capture entry that does not balance or takes more than was held, an
+    # account that would fall below its floor, ...
+    (JournalError, status.HTTP_422_UNPROCESSABLE_CONTENT),
 )
 
 
