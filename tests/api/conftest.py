@@ -7,7 +7,7 @@ and dropped by ``tests.support.database``.
 
 The service token the app validates is a test-only value injected through
 the environment before ``Settings`` is snapshotted; tests send it in the
-``X-Service-Token`` header.
+``X-Service-Token`` header (``tests.support.api`` holds it and the paths).
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.infrastructure.db.engine import build_db_url, create_db_engine, create_session_factory
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 from app.main import create_app
+from tests.support.api import TEST_SERVICE_TOKEN
 from tests.support.database import (
     create_scratch,
     drop_scratch,
@@ -28,20 +29,12 @@ from tests.support.database import (
     scratch_suite,
 )
 
-#: Test-only; never a real secret (it exists in no deployment).
-TEST_SERVICE_TOKEN = "ledger-api-test-service-token-0123456789abcdef"
-
 SUITE_SETTINGS, TEST_DB_NAME = scratch_suite(
     "LEDGER_TEST_DB_API",
     "ledger_db_test_api",
     extra_env={"SERVICE_TOKEN": TEST_SERVICE_TOKEN},
 )
 SUITE_DB_URL = build_db_url(SUITE_SETTINGS)
-
-#: Sent by every authenticated request of this suite.
-AUTH = {"X-Service-Token": TEST_SERVICE_TOKEN}
-
-API = "/api/v1/accounts"
 
 
 @pytest.fixture(scope="session")

@@ -1,1 +1,2 @@
-"""Presentation layer: API routers and dependency wiring."""
+"""Presentation layer: the HTTP API — routers, schemas, dependencies, middleware and
+error handlers."""

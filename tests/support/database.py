@@ -15,6 +15,9 @@ process and rewriting the same variables — cannot redirect this suite.
 
 Credentials read from the banking-infra ``.env`` stay in-process and are
 never printed.
+
+The suites also assert against the scratch database directly: ``balance``
+reads one account's stored balance and ``count`` the rows of one table.
 """
 
 from __future__ import annotations
@@ -25,8 +28,9 @@ from pathlib import Path
 import psycopg
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import URL
+from sqlalchemy import URL, Engine, text
 
+from app.domain.ledger import AccountReference
 from app.infrastructure.config import Settings
 
 BANKING_INFRA_ENV_FILE = Path.home() / "Payam" / "Project" / "banking-infra" / ".env"
@@ -165,3 +169,28 @@ def empty_all_tables(engine, database: str) -> None:
             {"database": database},
         )
         connection.execute(text(f"TRUNCATE TABLE {ALL_TABLES} CASCADE"))
+
+
+def balance(engine: Engine, reference: AccountReference) -> int:
+    with engine.connect() as connection:
+        return int(
+            connection.execute(
+                text("SELECT balance FROM ledger_accounts WHERE reference = :reference"),
+                {"reference": str(reference)},
+            ).scalar_one()
+        )
+
+
+def count(engine: Engine, table: str) -> int:
+    """Row count of one of the suite's tables (test isolation checks)."""
+    if table not in {
+        "ledger_accounts",
+        "journal_entries",
+        "journal_lines",
+        "posting_operations",
+        "reservations",
+        "reservation_status_history",
+    }:
+        raise ValueError(f"not a suite table: {table!r}")
+    with engine.connect() as connection:
+        return int(connection.execute(text(f"SELECT count(*) FROM {table}")).scalar_one())

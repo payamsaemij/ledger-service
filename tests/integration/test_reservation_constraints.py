@@ -27,7 +27,9 @@ from app.application.ledger.balances import RebuildBalancesHandler
 from app.application.ledger.reservations import ReserveFundsCommand, ReserveFundsHandler
 from app.domain.ledger import Money, OperationId
 from app.domain.ledger.currency import Currency
-from tests.integration.helpers import ALICE, BOB, count, open_world
+from tests.support.database import count
+from tests.support.ledger import ALICE, BOB
+from tests.support.world import open_world
 
 _NOW = datetime.now(UTC)
 _IN_AN_HOUR = _NOW + timedelta(hours=1)
