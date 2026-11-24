@@ -1,17 +1,19 @@
 """Rebuild-balances use case — keeping the balance projection honest.
 
-``LedgerAccount.balance`` is a projection: a cached answer to "what do
-this account's journal lines add up to?", maintained in the same
-transaction as every posting so reads never aggregate the journal. The
-journal is the source of truth.
+An account carries two projections, each maintained in the same
+transaction as the change that caused it so reads never aggregate anything:
+- ``balance`` answers "what do this account's journal lines add up to?";
+- ``reserved`` answers "what do its ACTIVE reservations hold in total?".
 
-This use case closes the loop:
+The journal and the reservations are the sources of truth. This use case
+closes the loop:
 - ``discrepancies`` reports every account whose stored balance is not the
-  net of its lines;
-- ``rebuild`` repairs exactly those accounts from the journal, and
+  net of its lines, or whose stored reserved amount is not the sum of its
+  active holds;
+- ``rebuild`` repairs exactly those accounts from those sources, and
   returns what it corrected.
 
-It only ever writes the projection. The journal is never touched to make
+It only ever writes the projections. The journal is never touched to make
 a balance fit: if the lines of an account add up to a balance that cannot
 exist (below its floor), the rebuild fails loudly instead.
 """
@@ -26,11 +28,13 @@ from app.domain.ledger.money import Money
 
 @dataclass(frozen=True, slots=True)
 class BalanceDiscrepancy:
-    """One account whose projection disagrees with its journal lines."""
+    """One account whose projections disagree with their sources."""
 
     account: AccountReference
     projected: int  # what the stored balance says
     per_journal: int  # what the account's lines add up to
+    projected_reserved: int = 0  # what the stored reserved amount says
+    per_reservations: int = 0  # what the account's active holds add up to
 
 
 class RebuildBalancesHandler:
@@ -56,7 +60,10 @@ class RebuildBalancesHandler:
             for discrepancy in found:
                 account = accounts[discrepancy.account]
                 uow.accounts.save(
-                    account.reproject(Money(discrepancy.per_journal, account.currency))
+                    account.reproject(
+                        Money(discrepancy.per_journal, account.currency),
+                        Money(discrepancy.per_reservations, account.currency),
+                    )
                 )
             if found:
                 uow.commit()
@@ -67,22 +74,26 @@ class RebuildBalancesHandler:
     def _compare(
         self, uow: UnitOfWork
     ) -> tuple[dict[AccountReference, LedgerAccount], tuple[BalanceDiscrepancy, ...]]:
-        """Lock every account, THEN compare each stored balance with its lines.
+        """Lock every account, THEN compare each stored projection with its source.
 
-        The order matters: locking waits for every in-flight posting to
-        commit and holds new ones off, so the journal total computed
-        afterwards describes exactly the balances being compared.
+        The order matters: locking waits for every in-flight change to
+        commit and holds new ones off, so the totals computed afterwards
+        describe exactly the projections being compared.
         """
         references = set(uow.accounts.journal_balances())  # the account list only
         accounts = uow.accounts.get_locked(references)
         per_journal = uow.accounts.journal_balances()
+        per_reservations = uow.reservations.held_amounts()
         found = tuple(
             BalanceDiscrepancy(
                 account=reference,
                 projected=account.balance.amount,
                 per_journal=per_journal[reference],
+                projected_reserved=account.reserved.amount,
+                per_reservations=per_reservations.get(reference, 0),
             )
             for reference, account in accounts.items()
             if account.balance.amount != per_journal[reference]
+            or account.reserved.amount != per_reservations.get(reference, 0)
         )
         return accounts, found

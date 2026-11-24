@@ -1,4 +1,4 @@
-"""Ports the posting use case depends on (implemented in Issues 7-8).
+"""Ports the use cases depend on (implemented since Issue 7).
 
 The domain defines the repositories; the application layer adds the
 transaction boundary they all share.
@@ -10,6 +10,7 @@ from app.domain.ledger.repository import (
     JournalEntryRepository,
     LedgerAccountRepository,
     PostingOperationRepository,
+    ReservationRepository,
 )
 
 
@@ -36,15 +37,16 @@ class ConcurrentUpdateError(Exception):
 class UnitOfWork(Protocol):
     """Transaction boundary of a posting.
 
-    ``accounts``, ``journal`` and ``operations`` exist only after
-    ``__enter__``; resolve them inside the with-block, never from a unit
-    of work that has exited. Whatever is staged is written together or
+    ``accounts``, ``journal``, ``operations`` and ``reservations`` exist only
+    after ``__enter__``; resolve them inside the with-block, never from a
+    unit of work that has exited. Whatever is staged is written together or
     not at all.
     """
 
     accounts: LedgerAccountRepository
     journal: JournalEntryRepository
     operations: PostingOperationRepository
+    reservations: ReservationRepository
 
     def __enter__(self) -> Self: ...
 
