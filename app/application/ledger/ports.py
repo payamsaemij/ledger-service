@@ -6,29 +6,18 @@ transaction boundary they all share.
 
 from typing import Protocol, Self
 
+# Re-exported: these two errors were defined here until the application got
+# its own ``exceptions`` module, and the unit of work's contract raises them.
+from app.application.ledger.exceptions import (
+    ConcurrentUpdateError,
+    OperationAlreadyRecordedError,
+)
 from app.domain.ledger.accounts.repository import LedgerAccountRepository
-from app.domain.ledger.journal.repository import JournalEntryRepository, PostingOperationRepository
+from app.domain.ledger.journal.repository import (
+    JournalEntryRepository,
+    PostingOperationRepository,
+)
 from app.domain.ledger.reservations.repository import ReservationRepository
-
-
-class OperationAlreadyRecordedError(Exception):
-    """Another transaction recorded this operation id first.
-
-    Raised by ``UnitOfWork.commit`` when the operation-id uniqueness
-    constraint fires: the caller's transaction has been rolled back in
-    full and it must re-read the recorded outcome.
-    """
-
-
-class ConcurrentUpdateError(Exception):
-    """Another transaction changed a row this unit of work had loaded.
-
-    Raised by ``UnitOfWork.commit`` or ``flush`` when an optimistic version
-    check fails: the row was loaded WITHOUT a lock and someone else wrote
-    it first. The transaction has been rolled back in full — retry from a
-    fresh unit of work. A posting that locks its accounts (``get_locked``)
-    can never hit this.
-    """
 
 
 class UnitOfWork(Protocol):
@@ -60,3 +49,6 @@ class UnitOfWork(Protocol):
     def commit(self) -> None: ...
 
     def rollback(self) -> None: ...
+
+
+__all__ = ["ConcurrentUpdateError", "OperationAlreadyRecordedError", "UnitOfWork"]

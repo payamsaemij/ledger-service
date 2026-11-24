@@ -10,7 +10,10 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.requests import Request
 from starlette.responses import Response
 
-from app.application.ledger.reservations import ExpireReservationsHandler, run_reservation_sweep
+from app.application.ledger.maintenance.expire_reservations import (
+    ExpireReservationsHandler,
+    run_reservation_sweep,
+)
 from app.infrastructure.config import Settings
 from app.infrastructure.db.engine import create_db_engine, create_session_factory
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork

@@ -1,7 +1,4 @@
-"""Read-side use cases: an account, its balance and its statement.
-
-Queries never lock and never write. Each one opens a unit of work only to
-read, and leaves it without committing.
+"""Reads one page of an account's statement.
 
 How a statement page gets its balances (the part worth understanding):
 the journal returns one page together with the account's balance right
@@ -11,22 +8,14 @@ subtracting each movement from the balance above it — so the page's
 numbers always add up, and always describe the same moment.
 """
 
-import base64
-import binascii
-import json
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from uuid import UUID
 
 from app.application.ledger.ports import UnitOfWork
+from app.application.ledger.queries.statement_cursor import decode_cursor, encode_cursor
 from app.domain.ledger import (
     AccountNotProvisionedError,
     AccountReference,
-    LedgerAccount,
-    Reservation,
-    ReservationNotFoundError,
-    StatementKey,
     StatementLine,
     net_movement,
 )
@@ -35,21 +24,6 @@ from app.domain.ledger import (
 STATEMENT_DEFAULT_LIMIT = 20
 STATEMENT_MAX_LIMIT = 100
 
-
-class InvalidStatementCursorError(ValueError):
-    """The cursor is not one this service issued (or not a cursor at all)."""
-
-
-@dataclass(frozen=True, slots=True)
-class AccountBalance:
-    """What an account holds at the moment of the read."""
-
-    account: AccountReference
-    currency: str
-    balance: int
-    reserved: int
-    available_balance: int
-    status: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,54 +53,6 @@ class StatementPage:
     next_cursor: str | None
     opening_balance: int | None
     closing_balance: int | None
-
-
-class GetAccountHandler:
-    """Reads one account."""
-
-    def __init__(self, uow: UnitOfWork) -> None:
-        self._uow = uow
-
-    def handle(self, reference: AccountReference) -> LedgerAccount:
-        with self._uow as uow:
-            account = uow.accounts.get(reference)
-            uow.rollback()
-        if account is None:
-            raise AccountNotProvisionedError(str(reference))
-        return account
-
-
-class GetBalanceHandler:
-    """Reads an account's balance."""
-
-    def __init__(self, uow: UnitOfWork) -> None:
-        self._uow = uow
-
-    def handle(self, reference: AccountReference) -> AccountBalance:
-        account = GetAccountHandler(self._uow).handle(reference)
-        return AccountBalance(
-            account=account.reference,
-            currency=account.currency.value,
-            balance=account.balance.amount,
-            reserved=account.reserved.amount,
-            available_balance=account.available_balance.amount,
-            status=account.status.value,
-        )
-
-
-class GetReservationHandler:
-    """Reads one reservation."""
-
-    def __init__(self, uow: UnitOfWork) -> None:
-        self._uow = uow
-
-    def handle(self, reservation_id: UUID) -> Reservation:
-        with self._uow as uow:
-            reservation = uow.reservations.get(reservation_id)
-            uow.rollback()
-        if reservation is None:
-            raise ReservationNotFoundError(reservation_id)
-        return reservation
 
 
 class GetStatementHandler:
@@ -209,34 +135,3 @@ def groups_last(lines: Sequence[StatementLine]) -> list[StatementLine]:
     """The lines of the OLDEST entry on a page (its last consecutive group)."""
     last_entry = lines[-1].entry_id
     return [line for line in lines if line.entry_id == last_entry]
-
-
-# --- the cursor ---------------------------------------------------------------
-#
-# Opaque to callers, but nothing secret: the key of the last line of a page,
-# so the next page can ask for "everything strictly older than this".
-
-
-def encode_cursor(key: StatementKey) -> str:
-    posted_at, entry_id, line_no = key
-    payload = json.dumps([posted_at.astimezone(UTC).isoformat(), entry_id.hex, line_no])
-    return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
-
-
-def decode_cursor(cursor: str) -> StatementKey:
-    try:
-        payload = base64.b64decode(cursor.encode("ascii"), altchars=b"-_", validate=True)
-        posted_at, entry_id_hex, line_no = json.loads(payload.decode("utf-8"))
-        if not isinstance(posted_at, str) or not isinstance(entry_id_hex, str):
-            raise TypeError("cursor fields are not strings")
-        if not isinstance(line_no, int) or isinstance(line_no, bool):
-            raise TypeError("cursor line number is not an integer")
-        moment = datetime.fromisoformat(posted_at)
-        if moment.tzinfo is None or moment.utcoffset() is None:
-            raise ValueError("cursor timestamp is not timezone-aware")
-        key = (moment.astimezone(UTC), UUID(hex=entry_id_hex), line_no)
-    except (ValueError, TypeError, binascii.Error, UnicodeError) as error:
-        raise InvalidStatementCursorError("not a valid statement cursor") from error
-    if key[2] < 1:
-        raise InvalidStatementCursorError("not a valid statement cursor")
-    return key
