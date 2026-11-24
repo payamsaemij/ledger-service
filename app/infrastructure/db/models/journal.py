@@ -13,6 +13,7 @@ from sqlalchemy import (
     Index,
     SmallInteger,
     String,
+    Text,
     UniqueConstraint,
     Uuid,
     text,
@@ -29,15 +30,40 @@ class JournalEntryModel(Base):
     balancing is enforced by the domain and, as a second line of defence, by
     the deferred ``journal_lines_balanced`` constraint trigger (see the
     schema migration): a transaction whose lines do not balance cannot commit.
+
+    A correction — a reversal or an adjustment — is a row of this table
+    like any other entry. It names the entry it corrects and says why it
+    was made and who asked for it; the database refuses one that does not
+    (``correction_is_justified``), an entry corrected twice by a reversal
+    (``reverses_entry_id`` is unique) and an entry naming itself.
     """
 
     __tablename__ = "journal_entries"
     __table_args__ = (
         UniqueConstraint("operation_id"),
+        # A reversing entry points at the entry it reverses; the original is
+        # never touched. Unique: an entry is reversed at most once.
+        UniqueConstraint("reverses_entry_id"),
         # The target of the lines' composite foreign key: a line carries its
         # entry's posting time, and this is what ties the two together.
         UniqueConstraint("entry_id", "posted_at", name="uq_journal_entries_entry_id_posted_at"),
         Index("ix_journal_entries_posted_at", "posted_at"),
+        CheckConstraint(
+            "(reverses_entry_id IS NULL AND adjusts_entry_id IS NULL"
+            " AND reason IS NULL AND requested_by IS NULL)"
+            " OR (reverses_entry_id IS NOT NULL AND adjusts_entry_id IS NULL"
+            " AND reason IS NOT NULL AND btrim(reason) <> ''"
+            " AND requested_by IS NOT NULL AND btrim(requested_by) <> '')"
+            " OR (adjusts_entry_id IS NOT NULL AND reverses_entry_id IS NULL"
+            " AND reason IS NOT NULL AND btrim(reason) <> ''"
+            " AND requested_by IS NOT NULL AND btrim(requested_by) <> '')",
+            name="correction_is_justified",
+        ),
+        CheckConstraint(
+            "(reverses_entry_id IS NULL OR reverses_entry_id <> entry_id)"
+            " AND (adjusts_entry_id IS NULL OR adjusts_entry_id <> entry_id)",
+            name="does_not_correct_itself",
+        ),
     )
 
     entry_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
@@ -49,6 +75,15 @@ class JournalEntryModel(Base):
     reverses_entry_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("journal_entries.entry_id", ondelete="RESTRICT")
     )
+    # An adjusting entry points at the entry it corrects. Both references
+    # always point at an entry that exists before the correction does.
+    adjusts_entry_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("journal_entries.entry_id", ondelete="RESTRICT")
+    )
+    # Why a correction was made, and who asked for it (NULL for a plain
+    # posting; see ``correction_is_justified``).
+    reason: Mapped[str | None] = mapped_column(Text)
+    requested_by: Mapped[str | None] = mapped_column(String(128))
     lines: Mapped[list[JournalLineModel]] = relationship(
         order_by="JournalLineModel.line_no", lazy="selectin"
     )

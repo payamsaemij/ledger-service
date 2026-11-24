@@ -54,3 +54,94 @@ class OperationRequestMismatchError(PostingOperationError):
             f"operation {operation_id!r} was already recorded with a different"
             " request; resend the original request or use a new operation id"
         )
+
+
+class UnknownOperationError(PostingOperationError):
+    """No posted entry exists under this operation id."""
+
+    def __init__(self, operation_id: object, refusal: str | None = None) -> None:
+        if refusal is None:
+            super().__init__(
+                f"operation {operation_id!r} is unknown: nothing was posted under it"
+            )
+        else:
+            super().__init__(
+                f"operation {operation_id!r} was refused ({refusal});"
+                " nothing was posted under it"
+            )
+        self.refusal = refusal
+
+
+class CorrectionError(JournalError):
+    """Base class of reversal and adjustment violations.
+
+    A correction is a new entry that undoes or corrects an earlier one; the
+    earlier entry is never touched.
+    """
+
+
+class CorrectionReasonRequiredError(CorrectionError):
+    def __init__(self) -> None:
+        super().__init__("a reversal or an adjustment must say why it was made")
+
+
+class CorrectionRequesterRequiredError(CorrectionError):
+    def __init__(self) -> None:
+        super().__init__("a reversal or an adjustment must say who asked for it")
+
+
+class ReversalOfReversalError(CorrectionError):
+    """A reversal is never undone by reversing it: post the entry again instead."""
+
+    def __init__(self, entry_id: object) -> None:
+        super().__init__(f"entry {entry_id} is itself a reversal; it cannot be reversed")
+
+
+class AdjustmentOfReversalError(CorrectionError):
+    def __init__(self, entry_id: object) -> None:
+        super().__init__(f"entry {entry_id} is a reversal; it cannot be adjusted")
+
+
+class AdjustmentOutsideOriginalError(CorrectionError):
+    """The adjustment touches an account its original entry never touched."""
+
+    def __init__(self, entry_id: object, accounts: list[str]) -> None:
+        super().__init__(
+            f"an adjustment of entry {entry_id} may only touch the accounts of that"
+            f" entry; {', '.join(accounts)} are not among them"
+        )
+        self.accounts = accounts
+
+
+class EntryAlreadyReversedError(CorrectionError):
+    """An entry is reversed at most once."""
+
+    def __init__(
+        self, entry_id: object, reversal_entry_id: object, reversal_operation_id: object
+    ) -> None:
+        super().__init__(
+            f"entry {entry_id} is already reversed by entry {reversal_entry_id}"
+            f" (operation {reversal_operation_id!r})"
+        )
+        self.entry_id = entry_id
+        self.reversal_entry_id = reversal_entry_id
+        self.reversal_operation_id = reversal_operation_id
+
+
+class EntryHasAdjustmentsError(CorrectionError):
+    """An entry that has adjustments of its own is not reversed until they are.
+
+    Corrections are undone in the opposite of the order they were made:
+    reversing an entry under a live adjustment would leave that adjustment
+    correcting nothing (a waived fee would stay waived while the fee itself
+    is handed back).
+    """
+
+    def __init__(self, entry_id: object, adjustments: list[object]) -> None:
+        super().__init__(
+            f"entry {entry_id} still has adjustments of its own"
+            f" ({', '.join(str(adjustment) for adjustment in adjustments)});"
+            " reverse them first"
+        )
+        self.entry_id = entry_id
+        self.adjustments = adjustments

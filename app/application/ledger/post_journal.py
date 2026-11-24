@@ -1,15 +1,12 @@
-"""Compatibility imports: the posting use case lives in ``commands.post_journal``.
+"""Compatibility imports: the posting use case and what every operation answers.
 
-New code imports from ``app.application.ledger.commands.post_journal``; this
-module only keeps the imports that worked before the split working.
+The use case lives in ``commands.post_journal``; the verdict and the result
+it shares with the reversal and the adjustment live in ``posting``. This
+module only keeps the imports that worked before they were split working.
 """
 
-from app.application.ledger.commands.post_journal import (
-    PostingResult,
-    PostingVerdict,
-    PostJournalCommand,
-    PostJournalHandler,
-)
+from app.application.ledger.commands.post_journal import PostJournalCommand, PostJournalHandler
+from app.application.ledger.posting import PostingResult, PostingVerdict
 
 __all__ = [
     "PostJournalCommand",

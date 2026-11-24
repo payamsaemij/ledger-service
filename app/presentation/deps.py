@@ -15,7 +15,7 @@ from fastapi.security import APIKeyHeader
 from sqlalchemy.orm import Session
 
 from app.application.ledger.ports import UnitOfWork
-from app.domain.ledger import AccountReference
+from app.domain.ledger import AccountReference, OperationId
 from app.infrastructure.config import Settings
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 
@@ -67,6 +67,16 @@ def parse_account_reference(value: str) -> AccountReference:
     """A request's account reference (422 when the string cannot be one)."""
     try:
         return AccountReference(value)
+    except ValueError as error:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(error)
+        ) from error
+
+
+def parse_operation_id(value: str) -> OperationId:
+    """An operation id in a request path (422 when the string cannot be one)."""
+    try:
+        return OperationId(value)
     except ValueError as error:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(error)

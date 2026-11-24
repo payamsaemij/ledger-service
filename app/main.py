@@ -85,6 +85,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     " X-Service-Token header."
                 ),
             },
+            {
+                "name": "operations",
+                "description": (
+                    "What the ledger answers for an operation, and undoing one"
+                    " (a reversal). Internal service API: requires the"
+                    " X-Service-Token header."
+                ),
+            },
         ],
         debug=settings.debug,
         lifespan=lifespan,

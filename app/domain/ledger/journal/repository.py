@@ -21,6 +21,25 @@ class JournalEntryRepository(Protocol):
 
     def find_by_operation(self, operation_id: OperationId) -> JournalEntry | None: ...
 
+    def reversal_of(self, entry_id: UUID) -> JournalEntry | None:
+        """The entry that reverses ``entry_id`` (``None`` when there is none).
+
+        A caller that means to reverse or adjust an entry must hold the row
+        locks of that entry's accounts BEFORE asking: every reversal of an
+        entry takes those locks, so once they are held the answer cannot
+        change until the caller's transaction ends.
+        """
+        ...
+
+    def open_adjustments_of(self, entry_id: UUID) -> tuple[JournalEntry, ...]:
+        """The adjustments of ``entry_id`` that are not reversed themselves, oldest first.
+
+        To be asked under the same locks as ``reversal_of``, and for the
+        same reason: an adjustment touches only the accounts of the entry it
+        corrects.
+        """
+        ...
+
     def statement_slice(
         self,
         reference: AccountReference,

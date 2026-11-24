@@ -10,7 +10,7 @@ one posting per operation id.
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier, Event
+from threading import Event
 
 from app.application.ledger.balances import RebuildBalancesHandler
 from app.application.ledger.post_journal import (
@@ -21,29 +21,10 @@ from app.application.ledger.post_journal import (
 from app.domain.ledger import AccountReference, Direction
 from tests.support.database import balance, count
 from tests.support.ledger import ALICE, BOB, FEE, line, operation, transfer_lines
+from tests.support.parallel import in_parallel
 from tests.support.world import open_world
 
 THREADS = 10
-
-
-def _in_parallel(jobs: list[Callable[[], object]]) -> list[object]:
-    """Run the jobs on one thread each, released together by a barrier.
-
-    Each result is the job's return value, or the exception it raised — so a
-    test that expected a verdict fails with that exception on screen instead
-    of hiding it in a worker thread.
-    """
-    gate = Barrier(len(jobs))
-
-    def run(job: Callable[[], object]) -> object:
-        gate.wait(timeout=15)  # every thread reaches its unit of work at once
-        try:
-            return job()
-        except Exception as error:  # noqa: BLE001 — handed to the test, never hidden
-            return error
-
-    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
-        return list(pool.map(run, jobs))
 
 
 def _send(
@@ -69,7 +50,7 @@ class TestLostUpdates:
     def test_parallel_postings_never_lose_an_update(self, uow_factory, engine):
         world = open_world(uow_factory)
 
-        verdicts = _in_parallel([_send(uow_factory, ALICE, BOB, 100) for _ in range(THREADS)])
+        verdicts = in_parallel([_send(uow_factory, ALICE, BOB, 100) for _ in range(THREADS)])
 
         assert verdicts == [PostingVerdict.POSTED] * THREADS
         assert balance(engine, ALICE) == 0  # 1,000 minus ten times 100, all ten counted
@@ -80,7 +61,7 @@ class TestLostUpdates:
     def test_parallel_postings_never_breach_the_floor(self, uow_factory, engine):
         world = open_world(uow_factory, {ALICE: 500, BOB: 0, FEE: 0})
 
-        verdicts = _in_parallel([_send(uow_factory, ALICE, BOB, 100) for _ in range(THREADS)])
+        verdicts = in_parallel([_send(uow_factory, ALICE, BOB, 100) for _ in range(THREADS)])
 
         # Exactly as many fit as the balance allows; the rest are refused, not queued.
         assert verdicts.count(PostingVerdict.POSTED) == 5
@@ -103,7 +84,7 @@ class TestDeadlocks:
             sender, receiver = (ALICE, BOB) if number % 2 == 0 else (BOB, ALICE)
             jobs.append(_send(uow_factory, sender, receiver, 100))
 
-        verdicts = _in_parallel(jobs)
+        verdicts = in_parallel(jobs)
 
         assert verdicts == [PostingVerdict.POSTED] * THREADS
         assert balance(engine, ALICE) == 1_000  # five out, five in
@@ -132,7 +113,7 @@ class TestDeadlocks:
 
             return job
 
-        outcomes = _in_parallel(
+        outcomes = in_parallel(
             [
                 lock_in_two_steps(ALICE, BOB, first_has_alice, second_has_bob),
                 lock_in_two_steps(BOB, ALICE, second_has_bob, first_has_alice),
@@ -151,7 +132,7 @@ class TestOnePostingPerOperation:
         world = open_world(uow_factory)
         command = PostJournalCommand(operation(), transfer_lines())
 
-        results = _in_parallel(
+        results = in_parallel(
             [lambda: PostJournalHandler(uow_factory()).handle(command) for _ in range(THREADS)]
         )
 
