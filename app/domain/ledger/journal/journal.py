@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from typing import Self
 from uuid import UUID
 
-from app.domain.ledger.exceptions import (
+from app.domain.ledger.journal.exceptions import (
     MixedCurrencyJournalError,
     TooFewLinesError,
     UnbalancedJournalError,

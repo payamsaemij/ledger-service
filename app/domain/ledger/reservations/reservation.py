@@ -25,13 +25,13 @@ from enum import Enum
 from typing import Self
 from uuid import UUID
 
-from app.domain.ledger.exceptions import (
+from app.domain.ledger.journal.exceptions import OperationRequestMismatchError
+from app.domain.ledger.journal.fingerprint import RequestFingerprint
+from app.domain.ledger.reservations.exceptions import (
     CaptureExceedsHoldError,
     InvalidReservationError,
-    OperationRequestMismatchError,
     ReservationNotActiveError,
 )
-from app.domain.ledger.journal.fingerprint import RequestFingerprint
 from app.domain.ledger.value_objects.account_reference import AccountReference
 from app.domain.ledger.value_objects.money import Money
 from app.domain.ledger.value_objects.operation_id import OperationId

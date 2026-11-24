@@ -20,7 +20,7 @@ from enum import Enum
 from typing import Self
 from uuid import UUID
 
-from app.domain.ledger.exceptions import (
+from app.domain.ledger.journal.exceptions import (
     OperationRequestMismatchError,
     PostingOperationError,
 )

@@ -13,7 +13,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from app.domain.ledger.accounts.account import LedgerAccount
-from app.domain.ledger.exceptions import AccountNotProvisionedError
+from app.domain.ledger.accounts.exceptions import AccountNotProvisionedError
 from app.domain.ledger.journal.journal import JournalEntry, JournalLine
 from app.domain.ledger.value_objects.account_reference import AccountReference
 

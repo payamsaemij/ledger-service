@@ -51,7 +51,7 @@ from typing import Self
 from uuid import UUID
 
 from app.domain.ledger.accounts.chart import ChartOfAccounts
-from app.domain.ledger.exceptions import (
+from app.domain.ledger.accounts.exceptions import (
     AccountCurrencyMismatchError,
     AccountError,
     FloorBreachError,

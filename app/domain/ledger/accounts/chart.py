@@ -4,7 +4,7 @@ from enum import Enum
 from typing import Self
 
 from app.domain.ledger.accounts.classification import AccountClassification
-from app.domain.ledger.exceptions import (
+from app.domain.ledger.accounts.exceptions import (
     ChartCycleError,
     ChartError,
     InactiveChartAccountError,

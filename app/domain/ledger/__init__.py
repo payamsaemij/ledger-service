@@ -4,10 +4,13 @@ Four packages, grouped by topic; this file re-exports their public names.
 - ``value_objects``: currency, direction, money, operation ids and account
   references. The leaf of the domain: it imports nothing from the other three.
 - ``journal``: entries and their lines, applying an entry to accounts, the
-  balance projection, the posting operation and its request fingerprint, and
-  the statement read model.
+  balance projection, the posting operation and its request fingerprint, the
+  statement read model, and the root of the domain's errors.
 - ``accounts``: the account aggregate and the chart of accounts.
 - ``reservations``: the reservation (hold) aggregate.
+
+Each topic keeps its own ``exceptions`` and its ``repository`` contract
+beside the objects they belong to.
 
 Two rules span two packages, so two pairs depend on each other: an entry is
 applied to accounts (``journal`` and ``accounts``), and request fingerprints
@@ -30,11 +33,10 @@ from app.domain.ledger.accounts.chart import (
     default_chart,
 )
 from app.domain.ledger.accounts.classification import AccountClassification
-from app.domain.ledger.exceptions import (
+from app.domain.ledger.accounts.exceptions import (
     AccountCurrencyMismatchError,
     AccountError,
     AccountNotProvisionedError,
-    CaptureExceedsHoldError,
     ChartCycleError,
     ChartError,
     FloorBreachError,
@@ -42,20 +44,17 @@ from app.domain.ledger.exceptions import (
     InactiveChartAccountError,
     InsufficientAvailableBalanceError,
     InvalidAccountTransitionError,
-    InvalidCaptureEntryError,
-    InvalidReservationError,
-    InvalidReservationTransitionError,
+    NonZeroBalanceCloseError,
+    UnknownChartAccountError,
+)
+from app.domain.ledger.accounts.repository import LedgerAccountRepository
+from app.domain.ledger.journal.exceptions import (
     JournalError,
     MixedCurrencyJournalError,
-    NonZeroBalanceCloseError,
     OperationRequestMismatchError,
     PostingOperationError,
-    ReservationError,
-    ReservationNotActiveError,
-    ReservationNotFoundError,
     TooFewLinesError,
     UnbalancedJournalError,
-    UnknownChartAccountError,
     ZeroAmountLineError,
 )
 from app.domain.ledger.journal.fingerprint import RequestFingerprint
@@ -63,13 +62,18 @@ from app.domain.ledger.journal.journal import JournalEntry, JournalLine
 from app.domain.ledger.journal.posting import AppliedPosting, apply_entry
 from app.domain.ledger.journal.posting_operation import PostingOperation, RejectionReason
 from app.domain.ledger.journal.projection import net_movement
+from app.domain.ledger.journal.repository import JournalEntryRepository, PostingOperationRepository
 from app.domain.ledger.journal.statement import StatementKey, StatementLine, StatementSlice
-from app.domain.ledger.repository import (
-    JournalEntryRepository,
-    LedgerAccountRepository,
-    PostingOperationRepository,
-    ReservationRepository,
+from app.domain.ledger.reservations.exceptions import (
+    CaptureExceedsHoldError,
+    InvalidCaptureEntryError,
+    InvalidReservationError,
+    InvalidReservationTransitionError,
+    ReservationError,
+    ReservationNotActiveError,
+    ReservationNotFoundError,
 )
+from app.domain.ledger.reservations.repository import ReservationRepository
 from app.domain.ledger.reservations.reservation import (
     Reservation,
     ReservationChange,

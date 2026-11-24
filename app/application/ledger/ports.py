@@ -6,12 +6,9 @@ transaction boundary they all share.
 
 from typing import Protocol, Self
 
-from app.domain.ledger.repository import (
-    JournalEntryRepository,
-    LedgerAccountRepository,
-    PostingOperationRepository,
-    ReservationRepository,
-)
+from app.domain.ledger.accounts.repository import LedgerAccountRepository
+from app.domain.ledger.journal.repository import JournalEntryRepository, PostingOperationRepository
+from app.domain.ledger.reservations.repository import ReservationRepository
 
 
 class OperationAlreadyRecordedError(Exception):
