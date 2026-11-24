@@ -2,8 +2,9 @@
 
 The shared mechanics (pointing the environment at the scratch database,
 snapshotting ``Settings``, creating/migrating/dropping it) live in
-``tests.support.database``; this file only names this suite's database and
-exposes the fixtures its tests use.
+``tests.support.database``; this file only names this suite's database
+(``ledger_db_test``, suffixed with the process id) and exposes the
+fixtures its tests use.
 """
 
 from __future__ import annotations
