@@ -2,7 +2,7 @@
 
 import pytest
 
-from app.domain.ledger import AccountReference
+from app.domain.ledger import AccountReference, own_accounts
 
 
 def test_accepts_in_bank_account_number() -> None:
@@ -33,3 +33,14 @@ def test_rejects_malformed_references(bad: str) -> None:
 
 def test_cash_is_one_of_the_ledger_own_accounts() -> None:
     assert AccountReference.cash().is_pseudo()
+
+
+def test_the_ledger_own_accounts_are_listed_once_in_the_order_of_the_chart() -> None:
+    assert own_accounts() == (
+        AccountReference.cash(),
+        AccountReference.loans(),
+        AccountReference.external_settlement(),
+        AccountReference.fee_income(),
+        AccountReference.interest_income(),
+    )
+    assert all(reference.is_pseudo() for reference in own_accounts())

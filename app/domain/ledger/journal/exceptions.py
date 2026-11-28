@@ -56,6 +56,34 @@ class OperationRequestMismatchError(PostingOperationError):
         )
 
 
+class BookingError(JournalError):
+    """Base class of refusals to book one of the bank's operations as asked."""
+
+
+class SameAccountTransferError(BookingError):
+    def __init__(self, reference: object) -> None:
+        super().__init__(
+            f"a transfer needs two accounts: {reference!r} is both where it comes from"
+            " and where it goes"
+        )
+
+
+class NotACustomerAccountError(BookingError):
+    """One of the ledger's own accounts was given where a customer's belongs."""
+
+    def __init__(self, reference: object) -> None:
+        super().__init__(
+            f"account {reference!r} is one of the ledger's own accounts, not a customer's"
+        )
+
+
+class InterestExceedsPaymentError(BookingError):
+    """A repayment cannot be more interest than it pays."""
+
+    def __init__(self, interest: int, amount: int) -> None:
+        super().__init__(f"a repayment of {amount} cannot contain {interest} of interest")
+
+
 class UnknownOperationError(PostingOperationError):
     """No posted entry exists under this operation id."""
 

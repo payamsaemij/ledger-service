@@ -15,6 +15,14 @@ from app.domain.ledger.value_objects.account_reference import AccountReference
 class LedgerAccountRepository(Protocol):
     def add(self, account: LedgerAccount) -> None: ...
 
+    def add_if_absent(self, account: LedgerAccount) -> bool:
+        """Provision ``account`` unless its reference is provisioned already.
+
+        ``True`` when this call created it. Two callers provisioning the same
+        account at once cannot both create it, and neither of them fails.
+        """
+        ...
+
     def get(self, reference: AccountReference) -> LedgerAccount | None: ...
 
     def reference_of_bank_account(self, bank_account_id: UUID) -> AccountReference | None:

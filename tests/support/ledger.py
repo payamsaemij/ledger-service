@@ -20,6 +20,8 @@ BOB = AccountReference("902019850522678907")
 FEE = AccountReference.fee_income()
 RAIL = AccountReference.external_settlement()
 CASH = AccountReference.cash()
+LOANS = AccountReference.loans()
+INTEREST = AccountReference.interest_income()
 
 
 def irr(amount: int) -> Money:
