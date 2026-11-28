@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.application.ledger.exceptions import ConflictingAccountEventError
-from app.infrastructure.events.kafka import EventDelivery, Outcome
+from app.infrastructure.events.delivery import EventDelivery, Outcome
 
 
 class FakeConsumer:
@@ -92,7 +92,7 @@ def test_a_message_that_keeps_failing_is_skipped_after_the_last_attempt(
 
     delivery = _delivery(handler, pauses)
     first, second = delivery.deliver(consumer, _message(7)), delivery.deliver(consumer, _message(7))
-    with caplog.at_level(logging.ERROR, logger="app.infrastructure.events.kafka"):
+    with caplog.at_level(logging.ERROR, logger="app.infrastructure.events.delivery"):
         last = delivery.deliver(consumer, _message(7))
 
     assert (first, second, last) == (Outcome.RETRY, Outcome.RETRY, Outcome.HANDLED)

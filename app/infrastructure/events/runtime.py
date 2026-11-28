@@ -15,14 +15,15 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.application.ledger.events.account_events import AccountLifecycleHandler
 from app.application.ledger.events.outbox_publisher import OutboxPublisher
 from app.infrastructure.config import Settings
-from app.infrastructure.db.repositories.events import SqlAlchemyEventOutbox
+from app.infrastructure.db.repositories.outbox_event import SqlAlchemyEventOutbox
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 from app.infrastructure.events import (
     ACCOUNT_EVENTS_CONSUMER_GROUP,
     ACCOUNT_EVENTS_TOPIC,
     LEDGER_EVENTS_TOPIC,
 )
-from app.infrastructure.events.kafka import EventConsumerThread, KafkaEventBroker
+from app.infrastructure.events.broker import KafkaEventBroker
+from app.infrastructure.events.consumer import EventConsumerThread
 
 logger = logging.getLogger(__name__)
 

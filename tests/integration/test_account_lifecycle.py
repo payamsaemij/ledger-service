@@ -4,7 +4,8 @@ The domain decides what a status allows; these tests show the decision
 survives the database: every status and the moment it was set are stored
 and read back, a change older than the last one does not move an account
 back, and an account the ledger is closing is closed by the posting that
-empties it.
+empties it. A bank account has at most one ledger account, and Account
+Service's events find that account by the bank account's id.
 
 Every test starts from a world where Alice holds 1,000.
 """
@@ -16,6 +17,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from app.application.ledger.commands.post_journal import PostJournalCommand, PostJournalHandler
 from app.application.ledger.posting import PostingVerdict
@@ -31,7 +33,7 @@ from app.domain.ledger import (
 from tests.integration.conftest import SUITE_DB_URL
 from tests.support.database import PROJECT_ROOT, balance
 from tests.support.ledger import ALICE, BOB, CASH, line, operation
-from tests.support.schema import write
+from tests.support.schema import read_row, write
 from tests.support.world import open_world
 
 
@@ -180,3 +182,83 @@ class TestTheMigrationOfTheFormerStatuses:
             (str(ALICE), "BLOCKED", 5, None),  # still taking nothing
             (str(BOB), "ACTIVE", 0, None),
         ]
+
+
+class TestOneLedgerAccountPerBankAccount:
+    def test_a_bank_account_cannot_get_a_second_ledger_account(self, uow_factory):
+        bank_account_id = uuid4()
+
+        def provision(number: str) -> None:
+            with uow_factory() as uow:
+                uow.accounts.add(
+                    LedgerAccount.provision(
+                        AccountReference(number), default_chart(), bank_account_id=bank_account_id
+                    )
+                )
+                uow.commit()
+
+        provision("901019700101123456")
+        with pytest.raises(IntegrityError) as excinfo:
+            provision("902019850522678907")
+
+        assert excinfo.value.orig.diag.constraint_name == "uq_ledger_accounts_bank_account_id"
+
+
+class TestTheAccountOfAnEventIsFound:
+    def test_a_bank_account_is_found_by_its_id(self, uow_factory):
+        bank_account_id = uuid4()
+        reference = AccountReference("903019700101123459")
+        with uow_factory() as uow:
+            uow.accounts.add(
+                LedgerAccount.provision(reference, default_chart(), bank_account_id=bank_account_id)
+            )
+            uow.commit()
+
+        with uow_factory() as uow:
+            found = uow.accounts.reference_of_bank_account(bank_account_id)
+            unknown = uow.accounts.reference_of_bank_account(uuid4())
+            uow.rollback()
+
+        assert (found, unknown) == (reference, None)
+
+    def test_the_lookup_locks_and_loads_nothing(self, uow_factory):
+        """Finding the account is not loading it: a change must load it again, under its lock."""
+        bank_account_id = uuid4()
+        reference = AccountReference("903019700101123459")
+        with uow_factory() as uow:
+            uow.accounts.add(
+                LedgerAccount.provision(reference, default_chart(), bank_account_id=bank_account_id)
+            )
+            uow.commit()
+
+        with uow_factory() as uow:
+            found = uow.accounts.reference_of_bank_account(bank_account_id)
+            assert found == reference
+            with pytest.raises(ValueError, match="was not loaded through this unit"):
+                uow.accounts.save(
+                    LedgerAccount.provision(
+                        found, default_chart(), bank_account_id=bank_account_id
+                    )
+                )
+            uow.rollback()
+
+    def test_after_the_lookup_the_account_is_locked_and_changed_as_usual(
+        self, uow_factory, engine
+    ):
+        bank_account_id = uuid4()
+        reference = AccountReference("903019700101123459")
+        with uow_factory() as uow:
+            uow.accounts.add(
+                LedgerAccount.provision(reference, default_chart(), bank_account_id=bank_account_id)
+            )
+            uow.commit()
+
+        with uow_factory() as uow:
+            found = uow.accounts.reference_of_bank_account(bank_account_id)
+            account = uow.accounts.get_locked({found})[found]
+            uow.accounts.save(account.status_changed(LedgerAccountStatus.FROZEN, changed_at=_at(1)))
+            uow.commit()
+
+        assert read_row(
+            engine, "SELECT status FROM ledger_accounts WHERE reference = :reference", {"reference": str(reference)}
+        ) == ("FROZEN",)

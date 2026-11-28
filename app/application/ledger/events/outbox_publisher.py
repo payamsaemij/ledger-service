@@ -11,8 +11,8 @@ therefore never crashes the app; it only delays announcing.
 import logging
 
 from app.application.ledger.events.ledger_events import envelope_of
+from app.application.ledger.events.ports import EventBroker, EventOutbox
 from app.application.ledger.periodic import run_periodic
-from app.application.ledger.ports import EventBroker, EventOutbox
 
 logger = logging.getLogger(__name__)
 

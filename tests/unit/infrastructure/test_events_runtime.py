@@ -12,7 +12,7 @@ import pytest
 
 from app.application.ledger.events.account_events import AccountLifecycleHandler
 from app.infrastructure.config import Settings
-from app.infrastructure.db.repositories.events import SqlAlchemyEventOutbox
+from app.infrastructure.db.repositories.outbox_event import SqlAlchemyEventOutbox
 from app.infrastructure.events import (
     ACCOUNT_EVENTS_CONSUMER_GROUP,
     ACCOUNT_EVENTS_TOPIC,

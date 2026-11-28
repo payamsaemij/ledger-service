@@ -16,9 +16,10 @@ from sqlalchemy import text
 from app.application.ledger.events.account_events import AccountLifecycleHandler
 from app.application.ledger.events.envelope import parse_event
 from app.application.ledger.events.outbox_publisher import OutboxPublisher
-from app.infrastructure.db.repositories.events import SqlAlchemyEventOutbox
+from app.infrastructure.db.repositories.outbox_event import SqlAlchemyEventOutbox
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
-from app.infrastructure.events.kafka import EventConsumerThread, KafkaEventBroker
+from app.infrastructure.events.broker import KafkaEventBroker
+from app.infrastructure.events.consumer import EventConsumerThread
 from tests.support.database import count
 from tests.support.events import (
     ALICES_NUMBER,
@@ -128,7 +129,7 @@ class TestConsumingAccountEvents:
                 ledger_ok.append(envelope["event_id"])
                 done.set()
 
-            with caplog.at_level(logging.ERROR, logger="app.infrastructure.events.kafka"):
+            with caplog.at_level(logging.ERROR, logger="app.infrastructure.events.delivery"):
                 _consume_until(kafka, topic, handler, done, own_group("ledger-it-poison"))
 
             assert ledger_ok == [good["event_id"]]

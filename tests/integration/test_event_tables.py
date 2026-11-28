@@ -12,18 +12,15 @@ import uuid
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
 
-from app.domain.ledger import (
-    AccountReference,
-    LedgerAccount,
-    LedgerAccountStatus,
-    default_chart,
-)
-from app.infrastructure.db.repositories.events import SqlAlchemyEventOutbox
+from app.infrastructure.db.repositories.outbox_event import SqlAlchemyEventOutbox
 from tests.support.database import count
-from tests.support.schema import expect_constraint, expect_trigger, write
+from tests.support.schema import (
+    expect_constraint,
+    expect_trigger,
+    read_row,
+    write,
+)
 
 HANDLER = "ledger.account-lifecycle"
 
@@ -58,11 +55,6 @@ def _outbox_row(**overrides) -> dict:
     }
 
 
-def _row(engine, statement: str, params: dict) -> tuple:
-    with engine.connect() as connection:
-        return tuple(connection.execute(text(statement), params).one())
-
-
 
 
 class TestTheInbox:
@@ -76,7 +68,7 @@ class TestTheInbox:
             uow.rollback()
 
         assert (first, redelivered) == (True, False)
-        assert _row(
+        assert read_row(
             engine,
             "SELECT handler_name, note FROM processed_events WHERE event_id = :id",
             {"id": event_id},
@@ -148,7 +140,7 @@ class TestTheOutbox:
 
         (pending,) = SqlAlchemyEventOutbox(session_factory).fetch_unpublished(10)
 
-        assert _row(engine, "SELECT event_id FROM outbox_events", {}) == (pending.event_id,)
+        assert read_row(engine, "SELECT event_id FROM outbox_events", {}) == (pending.event_id,)
 
     def test_a_published_event_is_not_fetched_again_and_is_stamped_once(
         self, uow_factory, session_factory, engine
@@ -160,7 +152,7 @@ class TestTheOutbox:
         (pending,) = outbox.fetch_unpublished(10)
 
         outbox.mark_published(pending.event_id)
-        stamp = _row(
+        stamp = read_row(
             engine,
             "SELECT published_at FROM outbox_events WHERE event_id = :id",
             {"id": pending.event_id},
@@ -168,7 +160,7 @@ class TestTheOutbox:
         outbox.mark_published(pending.event_id)
 
         assert stamp[0] is not None
-        assert _row(
+        assert read_row(
             engine,
             "SELECT published_at FROM outbox_events WHERE event_id = :id",
             {"id": pending.event_id},
@@ -187,7 +179,7 @@ class TestTheOutbox:
         outbox.record_failure(pending.event_id)
         outbox.record_failure(pending.event_id)
 
-        assert _row(
+        assert read_row(
             engine,
             "SELECT publish_attempts, published_at FROM outbox_events WHERE event_id = :id",
             {"id": pending.event_id},
@@ -305,7 +297,7 @@ class TestDeferredEvents:
         with uow_factory() as uow:
             uow.deferred.mark_applied(event_id, note="applied when the account opened")
             uow.commit()
-        stamp = _row(
+        stamp = read_row(
             engine,
             "SELECT applied_at, note FROM deferred_account_events WHERE event_id = :id",
             {"id": event_id},
@@ -317,7 +309,7 @@ class TestDeferredEvents:
             uow.commit()
 
         assert stamp[0] is not None and stamp[1] == "applied when the account opened"
-        assert _row(
+        assert read_row(
             engine,
             "SELECT applied_at, note FROM deferred_account_events WHERE event_id = :id",
             {"id": event_id},
@@ -391,84 +383,3 @@ class TestDeferredEvents:
         expect_trigger(
             engine, "UPDATE deferred_account_events SET note = 'rewritten'", {}, "already applied"
         )
-
-
-
-class TestOneLedgerAccountPerBankAccount:
-    def test_a_bank_account_cannot_get_a_second_ledger_account(self, uow_factory):
-        bank_account_id = uuid.uuid4()
-
-        def provision(number: str) -> None:
-            with uow_factory() as uow:
-                uow.accounts.add(
-                    LedgerAccount.provision(
-                        AccountReference(number), default_chart(), bank_account_id=bank_account_id
-                    )
-                )
-                uow.commit()
-
-        provision("901019700101123456")
-        with pytest.raises(IntegrityError) as excinfo:
-            provision("902019850522678907")
-
-        assert excinfo.value.orig.diag.constraint_name == "uq_ledger_accounts_bank_account_id"
-
-
-class TestTheAccountOfAnEventIsFound:
-    def test_a_bank_account_is_found_by_its_id(self, uow_factory):
-        bank_account_id = uuid.uuid4()
-        reference = AccountReference("903019700101123459")
-        with uow_factory() as uow:
-            uow.accounts.add(
-                LedgerAccount.provision(reference, default_chart(), bank_account_id=bank_account_id)
-            )
-            uow.commit()
-
-        with uow_factory() as uow:
-            found = uow.accounts.reference_of_bank_account(bank_account_id)
-            unknown = uow.accounts.reference_of_bank_account(uuid.uuid4())
-            uow.rollback()
-
-        assert (found, unknown) == (reference, None)
-
-    def test_the_lookup_locks_and_loads_nothing(self, uow_factory):
-        """Finding the account is not loading it: a change must load it again, under its lock."""
-        bank_account_id = uuid.uuid4()
-        reference = AccountReference("903019700101123459")
-        with uow_factory() as uow:
-            uow.accounts.add(
-                LedgerAccount.provision(reference, default_chart(), bank_account_id=bank_account_id)
-            )
-            uow.commit()
-
-        with uow_factory() as uow:
-            found = uow.accounts.reference_of_bank_account(bank_account_id)
-            assert found == reference
-            with pytest.raises(ValueError, match="was not loaded through this unit"):
-                uow.accounts.save(
-                    LedgerAccount.provision(
-                        found, default_chart(), bank_account_id=bank_account_id
-                    )
-                )
-            uow.rollback()
-
-    def test_after_the_lookup_the_account_is_locked_and_changed_as_usual(
-        self, uow_factory, engine
-    ):
-        bank_account_id = uuid.uuid4()
-        reference = AccountReference("903019700101123459")
-        with uow_factory() as uow:
-            uow.accounts.add(
-                LedgerAccount.provision(reference, default_chart(), bank_account_id=bank_account_id)
-            )
-            uow.commit()
-
-        with uow_factory() as uow:
-            found = uow.accounts.reference_of_bank_account(bank_account_id)
-            account = uow.accounts.get_locked({found})[found]
-            uow.accounts.save(account.status_changed(LedgerAccountStatus.FROZEN, changed_at=_at(1)))
-            uow.commit()
-
-        assert _row(
-            engine, "SELECT status FROM ledger_accounts WHERE reference = :reference", {"reference": str(reference)}
-        ) == ("FROZEN",)

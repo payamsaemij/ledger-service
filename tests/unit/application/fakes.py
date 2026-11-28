@@ -15,7 +15,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
 
-from app.application.ledger.ports import DeferredAccountEvent, OperationAlreadyRecordedError
+from app.application.ledger.events.ports import DeferredAccountEvent
+from app.application.ledger.ports import OperationAlreadyRecordedError
 from app.application.ledger.post_journal import PostJournalHandler
 from app.domain.ledger import (
     AccountReference,

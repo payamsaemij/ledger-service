@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from app.application.ledger.events.outbox_publisher import OutboxPublisher
-from app.application.ledger.ports import PendingOutboxEvent
+from app.application.ledger.events.ports import PendingOutboxEvent
 from tests.support.events import at
 
 TOPIC = "ledger.events.v1"

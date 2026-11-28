@@ -18,7 +18,7 @@ bank-account id: every event about one bank account lands in order.
 from uuid import UUID
 
 from app.application.ledger.events.envelope import build_envelope
-from app.application.ledger.ports import EventRecorder, PendingOutboxEvent
+from app.application.ledger.events.ports import EventRecorder, PendingOutboxEvent
 from app.domain.ledger.accounts.account import LedgerAccount
 
 PRODUCER_NAME = "ledger-service"

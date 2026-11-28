@@ -10,15 +10,19 @@ tables.
 """
 
 from app.infrastructure.db.repositories.account import SqlAlchemyLedgerAccountRepository
-from app.infrastructure.db.repositories.events import (
+from app.infrastructure.db.repositories.deferred_account_event import (
     SqlAlchemyDeferredAccountEvents,
-    SqlAlchemyEventOutbox,
-    SqlAlchemyEventRecorder,
-    SqlAlchemyProcessedEvents,
 )
 from app.infrastructure.db.repositories.journal import SqlAlchemyJournalEntryRepository
+from app.infrastructure.db.repositories.outbox_event import (
+    SqlAlchemyEventOutbox,
+    SqlAlchemyEventRecorder,
+)
 from app.infrastructure.db.repositories.posting_operation import (
     SqlAlchemyPostingOperationRepository,
+)
+from app.infrastructure.db.repositories.processed_event import (
+    SqlAlchemyProcessedEvents,
 )
 from app.infrastructure.db.repositories.reservation import (
     SqlAlchemyReservationRepository,

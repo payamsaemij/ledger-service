@@ -11,10 +11,10 @@ from types import SimpleNamespace
 
 from kafka.structs import TopicPartition
 
-from app.infrastructure.events.kafka import EventConsumerThread
+from app.infrastructure.events.consumer import EventConsumerThread
 
 PARTITION = TopicPartition("account.events.v1", 0)
-LOGGER = "app.infrastructure.events.kafka"
+LOGGER = "app.infrastructure.events.consumer"
 
 
 def _message(offset: int) -> SimpleNamespace:
