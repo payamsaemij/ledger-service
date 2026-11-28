@@ -39,6 +39,13 @@ class Settings(BaseSettings):
     ledger_db_user: str = "ledger_user"
     ledger_db_password: str
 
+    # --- Account lifecycle events over Kafka (CONTRACT-C) ---
+    # The ledger consumes Account Service's account events and announces its
+    # own. Gates both background workers (tests and CI run with them off).
+    kafka_bootstrap_servers: str = "127.0.0.1:9092"
+    events_enabled: bool = True
+    outbox_poll_interval_seconds: float = Field(default=2.0, gt=0)
+
     # --- Reservations (holds): the periodic expiry sweep ---
     # Holds are also ended lazily by every write on their account; the sweep
     # exists for accounts nothing else touches. Gates the lifespan task

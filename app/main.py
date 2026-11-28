@@ -14,6 +14,7 @@ from app.application.ledger.maintenance.expire_reservations import (
 from app.infrastructure.config import Settings
 from app.infrastructure.db.engine import create_db_engine, create_session_factory
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
+from app.infrastructure.events.runtime import EventsRuntime, start_events_runtime
 from app.presentation.api.router import api_router
 from app.presentation.api.v1 import health
 from app.presentation.error_handlers import register_exception_handlers
@@ -47,6 +48,14 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
             )
         )
 
+    # Account Service's events drive the lifecycle of the bank accounts the
+    # ledger holds, and the ledger announces its own events back. Both
+    # workers are gated by EVENTS_ENABLED. A broker outage never breaks
+    # start-up or the app: each worker retries with backoff.
+    events: EventsRuntime | None = None
+    if settings.events_enabled:
+        events = start_events_runtime(settings, application.state.session_factory)
+
     yield
 
     if sweep is not None:
@@ -54,6 +63,10 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         with suppress(asyncio.CancelledError):
             await sweep
         print("[shutdown] reservation sweep stopped")
+    if events is not None:
+        # Before the engine goes: both workers open units of work.
+        await events.stop()
+        print("[shutdown] events runtime stopped")
     engine.dispose()
     print("[shutdown] database connections disposed")
 

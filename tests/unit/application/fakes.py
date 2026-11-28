@@ -1,19 +1,21 @@
 """In-memory ports for use-case unit tests.
 
-Honours the same contracts as the PostgreSQL implementation (Issues 7-10):
+Honours the same contracts as the PostgreSQL implementation (Issues 7-12):
 one transaction per ``with`` block, every write staged and applied together
 at commit, rollback discarding exactly the staged writes, a transaction
-seeing its own staged writes when it reads, and operation-id uniqueness
-enforced at commit.
+seeing its own staged writes when it reads, and the keys the database
+keeps unique (operation ids, deferred event ids) refused at commit. The event ports behave the same way: an event the use
+case announces, an inbox row it writes and an event it defers are committed
+with the change they belong to, or not at all.
 """
 
 from collections import defaultdict
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from uuid import UUID
 
-from app.application.ledger.ports import OperationAlreadyRecordedError
+from app.application.ledger.ports import DeferredAccountEvent, OperationAlreadyRecordedError
 from app.application.ledger.post_journal import PostJournalHandler
 from app.domain.ledger import (
     AccountReference,
@@ -43,9 +45,25 @@ class InMemoryStore:
         self.operations: dict[OperationId, PostingOperation] = {}
         self.reservations: dict[UUID, Reservation] = {}
         self.history: list[ReservationChange] = []
+        #: What the ledger announced, in order: (event type, aggregate id, payload).
+        self.outbox: list[tuple[str, UUID, dict]] = []
+        #: The inbox: event id -> (handler name, note).
+        self.processed: dict[UUID, tuple[str, str | None]] = {}
+        self.deferred: dict[UUID, _DeferredEvent] = {}
         #: Runs at the start of every commit: the hook through which tests
         #: simulate a concurrent transaction that wins the race.
         self.before_commit: Callable[[], None] | None = None
+
+
+@dataclass
+class _DeferredEvent:
+    event: DeferredAccountEvent
+    applied: bool = False
+    note: str | None = None
+
+
+class AlreadyExists(Exception):
+    """What the database says when a key that must be unique already has a row."""
 
 
 class InMemoryUnitOfWork:
@@ -62,6 +80,12 @@ class InMemoryUnitOfWork:
         #: they would in PostgreSQL; rollback drops them.
         self._pending_reservations: dict[UUID, Reservation] = {}
         self.reservations = _Reservations(store, self._stage, self._pending_reservations)
+        #: Event-port writes of the OPEN transaction, visible to its reads.
+        self._pending_processed: set[UUID] = set()
+        self._pending_deferred: dict[UUID, _DeferredEvent] = {}
+        self.events = _Events(store, self._stage)
+        self.inbox = _Inbox(store, self._stage, self._pending_processed)
+        self.deferred = _DeferredEvents(store, self._stage, self._pending_deferred)
 
     def __enter__(self):
         self.rollback()
@@ -82,6 +106,10 @@ class InMemoryUnitOfWork:
                 raise OperationAlreadyRecordedError(
                     f"operation {operation.operation_id} is already recorded"
                 )
+        for event_id in self._pending_deferred:
+            if event_id in self._store.deferred:  # the deferred table's primary key
+                self.rollback()
+                raise AlreadyExists(f"deferred account event {event_id} already exists")
         placed = self._store.reservations
         for reservation in self._pending_reservations.values():
             if reservation.reservation_id in placed:
@@ -99,6 +127,8 @@ class InMemoryUnitOfWork:
         self._staged.clear()
         self._staged_operations.clear()
         self._pending_reservations.clear()
+        self._pending_processed.clear()
+        self._pending_deferred.clear()
 
     def _stage(
         self, write: Callable[[], None], operation: PostingOperation | None = None
@@ -130,6 +160,16 @@ class _Accounts:
 
     def save(self, account: LedgerAccount) -> None:
         self.add(account)
+
+    def reference_of_bank_account(self, bank_account_id: UUID) -> AccountReference | None:
+        return next(
+            (
+                account.reference
+                for account in self._store.accounts.values()
+                if account.bank_account_id == bank_account_id
+            ),
+            None,
+        )
 
     def journal_balances(self) -> dict[AccountReference, int]:
         # The reference definition in Python: the domain's own rule applied
@@ -300,6 +340,97 @@ class _Reservations:
 
     def record(self, change: ReservationChange) -> None:
         self._stage(lambda: self._store.history.append(change))
+
+
+class _Events:
+    """The outbox: what a use case announces is committed with its change."""
+
+    def __init__(self, store: InMemoryStore, stage: Callable[..., None]) -> None:
+        self._store = store
+        self._stage = stage
+
+    def record(self, event_type: str, aggregate_id: UUID, payload: dict) -> None:
+        self._stage(lambda: self._store.outbox.append((event_type, aggregate_id, dict(payload))))
+
+
+class _Inbox:
+    """The inbox: an event id is remembered in the transaction of its effect."""
+
+    def __init__(
+        self,
+        store: InMemoryStore,
+        stage: Callable[..., None],
+        pending: set[UUID],
+    ) -> None:
+        self._store = store
+        self._stage = stage
+        self._pending = pending
+
+    def record(
+        self, event_id: UUID, *, handler_name: str, note: str | None = None
+    ) -> bool:
+        if event_id in self._store.processed or event_id in self._pending:
+            return False
+        self._pending.add(event_id)
+        self._stage(lambda: self._remember(event_id, handler_name, note))
+        return True
+
+    def _remember(self, event_id: UUID, handler_name: str, note: str | None) -> None:
+        self._store.processed[event_id] = (handler_name, note)
+        self._pending.discard(event_id)
+
+
+class _DeferredEvents:
+    """Status events waiting for their account; applied at most once."""
+
+    def __init__(
+        self,
+        store: InMemoryStore,
+        stage: Callable[..., None],
+        pending: dict[UUID, _DeferredEvent],
+    ) -> None:
+        self._store = store
+        self._stage = stage
+        self._pending = pending
+
+    def add(
+        self,
+        event_id: UUID,
+        *,
+        account_id: UUID,
+        occurred_at: datetime,
+        payload: dict,
+    ) -> None:
+        self._pending[event_id] = _DeferredEvent(
+            event=DeferredAccountEvent(
+                event_id=event_id,
+                account_id=account_id,
+                occurred_at=occurred_at,
+                payload=dict(payload),
+                received_at=datetime.now(UTC),
+            )
+        )
+        self._stage(lambda: self._store.deferred.__setitem__(event_id, self._pending.pop(event_id)))
+
+    def waiting_for(self, account_id: UUID) -> tuple[DeferredAccountEvent, ...]:
+        # Committed events overlaid with this transaction's own writes.
+        visible = {**self._store.deferred, **self._pending}
+        return tuple(
+            holder.event
+            for holder in sorted(
+                visible.values(),
+                key=lambda holder: (holder.event.occurred_at, holder.event.event_id),
+            )
+            if holder.event.account_id == account_id and not holder.applied
+        )
+
+    def mark_applied(self, event_id: UUID, *, note: str | None = None) -> None:
+        self._stage(lambda: self._apply(event_id, note))
+
+    def _apply(self, event_id: UUID, note: str | None) -> None:
+        holder = self._store.deferred[event_id]
+        holder.applied = True
+        holder.note = note
 
 
 class _Operations:

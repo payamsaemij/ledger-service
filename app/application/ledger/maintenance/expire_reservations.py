@@ -5,12 +5,12 @@ the loop the application's lifespan starts, and ``ExpireReservationsHandler``
 is the one pass it repeats.
 """
 
-import asyncio
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
 
 from app.application.ledger.expiry import expire_due_holds
+from app.application.ledger.periodic import run_periodic
 from app.application.ledger.ports import UnitOfWork
 from app.domain.ledger import AccountReference, Reservation
 
@@ -66,26 +66,19 @@ async def run_reservation_sweep(
 
     The synchronous pass runs off the event loop (``to_thread``), so request
     handling never waits on it. A failing pass is logged and the next
-    interval runs again — the loop itself never dies.
-
-    On shutdown the loop stops, but a pass that is already running is left
-    to finish: its thread cannot be interrupted, and it must not go on
-    working after the application has disposed its database engine. Each
+    interval runs again — the loop itself never dies. On shutdown a pass
+    that is already running is left to finish (see ``periodic``): each
     account it handles is a transaction of its own, so finishing is safe.
     """
-    while True:
-        await asyncio.sleep(interval_seconds)
-        running = asyncio.ensure_future(asyncio.to_thread(service.handle))
-        try:
-            expired = await asyncio.shield(running)
-        except asyncio.CancelledError:
-            # Shutdown while a pass is in flight: wait for it, then stop.
-            await asyncio.wait({running})
-            if not running.cancelled():
-                running.exception()  # retrieved here: it is not this loop's to log
-            raise
-        except Exception:  # noqa: BLE001 - keep the loop alive no matter what
-            logger.exception("reservation sweep cycle failed; retrying next interval")
-        else:
-            if expired:
-                logger.info("reservation sweep: ended %d expired hold(s)", len(expired))
+
+    def report(expired: tuple) -> None:
+        if expired:
+            logger.info("reservation sweep: ended %d expired hold(s)", len(expired))
+
+    await run_periodic(
+        service.handle,
+        interval_seconds,
+        logger=logger,
+        name="reservation sweep cycle",
+        after=report,
+    )

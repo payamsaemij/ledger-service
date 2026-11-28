@@ -23,6 +23,7 @@ from uuid import uuid4
 import pytest
 
 from app.application.ledger.balances import RebuildBalancesHandler
+from app.application.ledger.maintenance.expire_reservations import run_reservation_sweep
 from app.application.ledger.post_journal import (
     PostingVerdict,
     PostJournalCommand,
@@ -564,8 +565,6 @@ class TestExpirySweep:
 
 
 def test_the_sweep_loop_runs_a_pass_every_interval_and_survives_a_failure(monkeypatch) -> None:
-    from app.application.ledger.maintenance import expire_reservations as module
-
     passes, sleeps = [], []
 
     class Service:
@@ -580,10 +579,10 @@ def test_the_sweep_loop_runs_a_pass_every_interval_and_survives_a_failure(monkey
         if len(sleeps) == 3:
             raise asyncio.CancelledError()  # the application shuts down
 
-    monkeypatch.setattr(module.asyncio, "sleep", sleep)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
 
     with pytest.raises(asyncio.CancelledError):
-        asyncio.run(module.run_reservation_sweep(Service(), 5))
+        asyncio.run(run_reservation_sweep(Service(), 5))
 
     assert sleeps == [5, 5, 5]  # one pass per interval, after each sleep
     assert len(passes) == 2  # the failing pass did not end the loop
@@ -593,8 +592,6 @@ def test_stopping_the_sweep_lets_the_pass_in_flight_finish() -> None:
     """The pass runs on a thread that cannot be interrupted, and it must not
     go on working after the application has disposed its engine: on
     shutdown the loop waits for it before it stops."""
-    from app.application.ledger.maintenance import expire_reservations as module
-
     started, may_finish = threading.Event(), threading.Event()
 
     class SlowService:
@@ -606,7 +603,7 @@ def test_stopping_the_sweep_lets_the_pass_in_flight_finish() -> None:
     async def scenario() -> None:
         # An interval of zero makes the loop sleep no time at all: a pass
         # starts at once, and asyncio.sleep(0) still yields to the loop.
-        loop = asyncio.create_task(module.run_reservation_sweep(SlowService(), 0))
+        loop = asyncio.create_task(run_reservation_sweep(SlowService(), 0))
         try:
             assert await asyncio.to_thread(started.wait, 5)  # a pass is in flight
             loop.cancel()  # the application shuts down
