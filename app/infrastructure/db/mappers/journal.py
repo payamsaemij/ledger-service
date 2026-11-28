@@ -1,6 +1,6 @@
 """Journal entries and their lines: domain object to ORM rows and back."""
 
-from app.domain.ledger.journal.journal import JournalEntry, JournalLine
+from app.domain.ledger.journal.journal import JournalEntry, JournalLine, PostingKind
 from app.domain.ledger.value_objects.account_reference import AccountReference
 from app.domain.ledger.value_objects.currency import Currency
 from app.domain.ledger.value_objects.direction import Direction
@@ -19,6 +19,7 @@ def entry_to_model(entry: JournalEntry) -> JournalEntryModel:
         adjusts_entry_id=entry.adjusts_entry_id,
         reason=entry.reason,
         requested_by=entry.requested_by,
+        kind=entry.kind.value if entry.kind is not None else None,
         lines=[
             JournalLineModel(
                 line_no=number,
@@ -51,4 +52,5 @@ def entry_from_model(model: JournalEntryModel) -> JournalEntry:
         adjusts_entry_id=model.adjusts_entry_id,
         reason=model.reason,
         requested_by=model.requested_by,
+        kind=PostingKind(model.kind) if model.kind is not None else None,
     )
