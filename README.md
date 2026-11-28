@@ -54,7 +54,10 @@ Amounts are integers in Rials, times are UTC.
 | `GET /api/v1/reservations/{reservation_id}` | the reservation and, if it ended, how |
 | `POST /api/v1/reservations/{reservation_id}/capture` | posts a journal entry that takes the held funds |
 | `POST /api/v1/reservations/{reservation_id}/release` | lifts the hold; nothing moves |
+| `POST /api/v1/operations` | the outcome of posting a transfer, an external transfer, a loan disbursement or a loan repayment |
+| `GET /api/v1/operations/{operation_id}` | the outcome recorded under that operation id |
 | `POST /api/v1/operations/{operation_id}/reverse` | the outcome of undoing, in full, the entry posted under that operation |
+| `POST /api/v1/operations/{operation_id}/adjust` | the outcome of correcting part of that entry with a new one |
 
 The statement is paged with a cursor, not an offset: pass the page's
 `next_cursor` to read further back. Every line carries `balance_after`,
@@ -92,6 +95,99 @@ account, a cursor this service did not issue, a `limit` outside 1–100, a
 hold larger than what is available, a capture entry that does not balance
 or takes more than was held).
 
+### Posting the bank's operations
+
+Transfer Service and Lending Service do not send journal lines. They say
+what happened — a transfer, a loan paid out, a loan paid back — under an
+operation id of their own, and the ledger decides which accounts the
+entry moves:
+
+```json
+{
+  "operation_id": "a1b2c3:execute",
+  "type": "TRANSFER",
+  "source_account_reference": "901019700101123456",
+  "destination_account_reference": "902019850522678907",
+  "amount": 100000,
+  "fee": 2500
+}
+```
+
+| `type` | The entry it posts |
+|---|---|
+| `TRANSFER` | source −(amount + fee), destination +amount, `FEE-INCOME` +fee |
+| `EXTERNAL_TRANSFER` | source −(amount + fee), `EXTERNAL-SETTLEMENT` +amount, `FEE-INCOME` +fee |
+| `LOAN_DISBURSEMENT` | `LOANS` +amount, the borrower's account +amount |
+| `LOAN_REPAYMENT` | the borrower's account −amount, `LOANS` +(amount − interest), `INTEREST-INCOME` +interest |
+
+All the legs are one journal entry: they post together or not at all.
+Amounts are integers in Rials (`currency` is `IRR`, the only currency the
+ledger keeps); `fee` and `interest` default to 0 and `interest` may not
+exceed `amount`. A leg that moves nothing is not written. A repayment can
+never pay down more than the bank is owed: `LOANS` cannot go below zero, so
+an overpayment is refused whole.
+
+`CASH`, `LOANS`, `EXTERNAL-SETTLEMENT`, `FEE-INCOME` and `INTEREST-INCOME`
+are the ledger's own accounts: what the bank holds, lends, owes to the
+payment rails and earns. No request names one of them where a customer's
+account belongs, and nothing a caller sends moves them directly — the
+operations above are how they move. The service opens them itself when it
+starts (several instances may start at once), so there is no endpoint and
+no backfill for them. An external transfer's amount waits in
+`EXTERNAL-SETTLEMENT` until the rail settles it; settling is not part of
+this API yet.
+
+**Results.** Every outcome the ledger decides is a `200` whose body says
+what happened; a caller maps `result` and never parses a message or a
+status code:
+
+| `result` | Meaning |
+|---|---|
+| `POSTED` | the entry is posted; `journal_entry_id` names it |
+| `DUPLICATE` | this operation id was recorded already; the body is that recorded outcome |
+| `INSUFFICIENT_FUNDS`, `ACCOUNT_INELIGIBLE` | refused by the state of an account — what it has available, its status, or its not being provisioned; `detail` says which account and why, and nothing moved |
+
+An operation id has exactly one outcome, recorded in the same transaction
+as its entry and final from then on. A request sent again — after a lost
+answer, a timeout, a restart — is answered from that record and never
+posts twice. That holds for refusals too: an id that answered
+`INSUFFICIENT_FUNDS` answers it forever, so another attempt is another
+operation id.
+
+`422` is for a request the ledger refuses without recording anything, so
+the operation id stays unused and the corrected request may use it: an
+operation that cannot be booked as described (a transfer between one
+account and itself, one of the ledger's own accounts given where a
+customer's belongs, more interest than a repayment pays), a malformed
+request, or a recorded id sent with another request — never `409`, which
+this API keeps for "already done".
+
+**An answer that never arrived.** When the connection drops or the request
+times out, the caller does not know whether its operation posted. It
+resolves that under the same operation id, either way:
+
+- `GET /api/v1/operations/{operation_id}` answers `200` with the recorded
+  outcome (a posted operation answers `DUPLICATE` with its entry: it was
+  posted already), or `404`: nothing is recorded under the id, so nothing
+  was posted;
+- or the caller sends the request again, which answers exactly the same.
+
+A `404` is a fact about now: a request of the caller's that is still on
+its way is not recorded yet and may still post. So after a `404` the
+caller sends the request again — safe under the same id — instead of
+concluding that it never will.
+
+For Transfer Service and Lending Service: `POSTED` and `DUPLICATE` mean
+posted, the two refusals mean not posted, with a reason that is final.
+Operation ids are theirs to mint (`{transfer_id}:execute`,
+`{loan_id}:disburse`, `{loan_id}:repayment:{n}`); the ledger treats an id
+as opaque.
+
+Each entry remembers which operation it books (`journal_entries.kind`),
+and so do its corrections; entries the ledger posts for no operation in
+particular carry none. The API does not expose it yet: it is there for
+reconciliation and reporting straight from the journal.
+
 ### Reversals and adjustments
 
 A posted entry is never edited or deleted. A mistake is corrected with a
@@ -111,13 +207,12 @@ forever.
 - **Adjustment.** Corrects part of an entry — a fee given back, a
   shortfall completed — with lines of the caller's choosing, on the
   accounts of the entry it corrects only. Anything else is a new posting,
-  not an adjustment. Adjustments are posted with `PostAdjustmentHandler`
-  and have no endpoint yet.
+  not an adjustment.
 
-Reversing is idempotent per the caller's `operation_id` (in the body; the
-operation being reversed is in the path). A retried request answers
-`DUPLICATE` with the first outcome; the same id used for another entry is
-refused, never answered as a duplicate. Every `200` carries a `result`
+Both are idempotent per the caller's `operation_id` (in the body; the
+operation being corrected is in the path). A retried request answers
+`DUPLICATE` with the first outcome; the same id used for another request
+is refused, never answered as a duplicate. Every `200` carries a `result`
 the caller maps — `POSTED`, `DUPLICATE`, `INSUFFICIENT_FUNDS` or
 `ACCOUNT_INELIGIBLE` — because only an answer that reached the caller
 says what happened.
@@ -127,7 +222,8 @@ callers map them: `404` nothing was posted under the operation; `409` the
 entry is already reversed (callers read every `409` as "already done");
 `422` anything else the ledger refuses — an operation id reused for
 another request, a reversal of a reversal, an entry that still has
-adjustments, a missing reason or requester.
+adjustments, an adjustment that reaches an account of another entry, a
+missing reason or requester.
 
 Reversals and adjustments are for authenticated internal services (the
 `X-Service-Token`): each must say who asked for it (`requested_by`) and
@@ -158,6 +254,13 @@ Interactive documentation: `/docs`.
 - Foreign keys that a transaction satisfies with rows it creates itself are
   `DEFERRABLE`: they are checked at commit, so the order of the statements
   inside the transaction cannot decide whether it succeeds.
+- The ledger's own accounts (`CASH`, `LOANS`, `EXTERNAL-SETTLEMENT`,
+  `FEE-INCOME`, `INTEREST-INCOME`) are opened by the service when it
+  starts, with one insert per account that does nothing for an account
+  that is there already — so instances may start at once, and no request
+  ever finds one missing. Which lines a transfer, an external transfer, a
+  disbursement or a repayment is made of is the ledger's rule
+  (`app/domain/ledger/journal/booking`), never something a caller sends.
 - A ledger account's status is its bank account's status at Account
   Service; the ledger never changes an account's fate on its own. What each
   status still allows where the money is, is the ledger's rule (see
