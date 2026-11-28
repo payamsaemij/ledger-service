@@ -23,7 +23,19 @@ from app.domain.ledger import (
     net_movement,
 )
 from tests.support.database import balance, count
-from tests.support.ledger import ALICE, BOB, CASH, FEE, RAIL, irr, line, operation, transfer_lines
+from tests.support.ledger import (
+    ALICE,
+    BOB,
+    CASH,
+    FEE,
+    INTEREST,
+    LOANS,
+    RAIL,
+    irr,
+    line,
+    operation,
+    transfer_lines,
+)
 from tests.support.world import open_world
 
 RICH_WORLD = {ALICE: 1_000_000, BOB: 0, FEE: 0}
@@ -102,11 +114,21 @@ def _versions(engine) -> dict[str, int]:
 
 
 def test_an_account_without_lines_has_a_journal_balance_of_zero(uow_factory, engine):
+    """Every account of the world, the ledger's own five among them: they
+    exist from the start, so the first posting that moves one finds it."""
     open_world(uow_factory, RICH_WORLD)
 
     by_sql, by_domain = _two_readings(uow_factory, engine)
 
-    assert by_sql == by_domain == {ALICE: 1_000_000, BOB: 0, FEE: 0, RAIL: 0, CASH: 1_000_000}
+    assert by_sql == by_domain == {
+        ALICE: 1_000_000,
+        BOB: 0,
+        FEE: 0,
+        RAIL: 0,
+        CASH: 1_000_000,
+        LOANS: 0,
+        INTEREST: 0,
+    }
 
 
 def test_the_stored_balances_are_exactly_what_the_journal_adds_up_to(uow_factory, engine):
@@ -121,6 +143,8 @@ def test_the_stored_balances_are_exactly_what_the_journal_adds_up_to(uow_factory
         FEE: 50,
         RAIL: 2_000,
         CASH: 1_004_900,
+        LOANS: 0,
+        INTEREST: 0,
     }
     assert {reference: balance(engine, reference) for reference in by_domain} == by_domain
 

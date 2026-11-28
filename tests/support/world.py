@@ -11,8 +11,9 @@ from app.domain.ledger import (
     LedgerAccount,
     OperationId,
     default_chart,
+    own_accounts,
 )
-from tests.support.ledger import ALICE, BOB, CASH, FEE, RAIL, line, operation
+from tests.support.ledger import ALICE, BOB, CASH, FEE, line, operation
 
 #: Opening balances of the world every posting test starts from.
 WORLD = {ALICE: 1_000, BOB: 0, FEE: 0}
@@ -34,7 +35,9 @@ def fund(
 
     Accounts open at zero in this ledger, so a test world gets its money the
     only way money can arrive: a journal entry (debit cash, credit each
-    funded account). Returns the number of journal entries written.
+    funded account). The ledger's own accounts must be there already, as
+    the application opens them when it starts (``provision`` does it here).
+    Returns the number of journal entries written.
     """
     funded = {reference: amount for reference, amount in balances.items() if amount}
     if not funded:
@@ -55,10 +58,14 @@ def fund(
 
 
 def provision(uow_factory: Callable[[], UnitOfWork], *rows: LedgerAccount) -> None:
-    """Store the accounts in one committed transaction of their own."""
+    """Store the accounts the ledger does not have yet, in one committed transaction.
+
+    An account that is there already is left exactly as it is: the
+    application itself opens the ledger's own accounts when it starts.
+    """
     with uow_factory() as uow:
         for account in rows:
-            uow.accounts.add(account)
+            uow.accounts.add_if_absent(account)
         uow.commit()
 
 
@@ -78,7 +85,7 @@ def open_world(
     """
     balances = WORLD if balances is None else balances
     # The standard cast of accounts, plus whatever the test asked for beyond it.
-    cast = {*balances, ALICE, BOB, FEE, RAIL, CASH}
+    cast = {*balances, ALICE, BOB, *own_accounts()}
     provision(uow_factory, *unfunded(*sorted(cast, key=str)))
     entries = fund(lambda: PostJournalHandler(uow_factory()), balances)
     return FundedWorld(entries=entries, lines=entries * (1 + sum(1 for amount in balances.values() if amount)))

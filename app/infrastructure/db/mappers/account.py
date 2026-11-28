@@ -8,19 +8,30 @@ from app.domain.ledger.value_objects.money import Money
 from app.infrastructure.db.models.account import LedgerAccountModel
 
 
+def account_values(account: LedgerAccount) -> dict[str, object]:
+    """The columns an account fills when the ledger stores it.
+
+    Everything else on its row is the database's own (the optimistic
+    version, the timestamps). Both ways of storing an account — the ORM's
+    insert and the insert-if-absent of provisioning — take them from here,
+    so they can never store different things.
+    """
+    return {
+        "reference": str(account.reference),
+        "control_code": account.control_code,
+        "normal_balance": account.normal_balance.value,
+        "currency": account.currency.value,
+        "balance": account.balance.amount,
+        "reserved": account.reserved.amount,
+        "min_balance": account.min_balance.amount,
+        "status": account.status.value,
+        "bank_account_id": account.bank_account_id,
+        "status_changed_at": account.status_changed_at,
+    }
+
+
 def account_to_model(account: LedgerAccount) -> LedgerAccountModel:
-    return LedgerAccountModel(
-        reference=str(account.reference),
-        control_code=account.control_code,
-        normal_balance=account.normal_balance.value,
-        currency=account.currency.value,
-        balance=account.balance.amount,
-        reserved=account.reserved.amount,
-        min_balance=account.min_balance.amount,
-        status=account.status.value,
-        bank_account_id=account.bank_account_id,
-        status_changed_at=account.status_changed_at,
-    )
+    return LedgerAccountModel(**account_values(account))
 
 
 def account_from_model(model: LedgerAccountModel) -> LedgerAccount:
