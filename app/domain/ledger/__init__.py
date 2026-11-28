@@ -21,7 +21,11 @@ Zero imports from outside the standard library: the domain stays pure so
 its rules stay testable without FastAPI, SQLAlchemy or a database.
 """
 
-from app.domain.ledger.accounts.account import LedgerAccount, LedgerAccountStatus
+from app.domain.ledger.accounts.account import (
+    BANK_ACCOUNT_STATUSES,
+    LedgerAccount,
+    LedgerAccountStatus,
+)
 from app.domain.ledger.accounts.chart import (
     CASH_CONTROL,
     CUSTOMER_DEPOSITS_CONTROL,
@@ -44,7 +48,7 @@ from app.domain.ledger.accounts.exceptions import (
     InactiveChartAccountError,
     InsufficientAvailableBalanceError,
     InvalidAccountTransitionError,
-    NonZeroBalanceCloseError,
+    StaleAccountStatusError,
     UnknownChartAccountError,
 )
 from app.domain.ledger.accounts.repository import LedgerAccountRepository
@@ -103,6 +107,7 @@ __all__ = [
     "AdjustmentOfReversalError",
     "AdjustmentOutsideOriginalError",
     "AppliedPosting",
+    "BANK_ACCOUNT_STATUSES",
     "CaptureExceedsHoldError",
     "CASH_CONTROL",
     "ChartAccount",
@@ -137,7 +142,6 @@ __all__ = [
     "LedgerAccountStatus",
     "MixedCurrencyJournalError",
     "Money",
-    "NonZeroBalanceCloseError",
     "OperationId",
     "OperationRequestMismatchError",
     "PostingOperation",
@@ -153,6 +157,7 @@ __all__ = [
     "ReservationRepository",
     "ReversalOfReversalError",
     "ReservationStatus",
+    "StaleAccountStatusError",
     "StatementKey",
     "StatementLine",
     "StatementSlice",

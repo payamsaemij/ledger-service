@@ -18,6 +18,7 @@ from app.domain.ledger import Direction, LedgerAccountStatus, RejectionReason
 from app.infrastructure.db.models import Base
 from tests.support.database import count
 from tests.support.ledger import ALICE, BOB, operation
+from tests.support.schema import expect_constraint, expect_trigger, write
 
 _INSERT_ACCOUNT = (
     "INSERT INTO ledger_accounts (reference, control_code, normal_balance, currency,"
@@ -45,20 +46,15 @@ _INSERT_OPERATION = (
 )
 
 
-def _write(engine, statement: str, params: dict) -> None:
-    with engine.begin() as connection:
-        connection.execute(text(statement), params)
-
-
 def _account(engine, reference: str = str(ALICE), **overrides) -> None:
     params = {"reference": reference, "balance": 1_000, "floor": 0, "status": "ACTIVE"}
-    _write(engine, _INSERT_ACCOUNT, {**params, **overrides})
+    write(engine, _INSERT_ACCOUNT, {**params, **overrides})
 
 
 def _entry(engine) -> tuple[uuid.UUID, str]:
     """One entry row (no lines yet); the caller adds the lines."""
     entry, operation_id = uuid.uuid4(), str(operation())
-    _write(engine, _INSERT_ENTRY, {"entry": entry, "operation": operation_id})
+    write(engine, _INSERT_ENTRY, {"entry": entry, "operation": operation_id})
     return entry, operation_id
 
 
@@ -87,73 +83,58 @@ def _balanced_entry(engine) -> uuid.UUID:
     return entry
 
 
-def _expect_constraint(engine, statement: str, params: dict, error: str, constraint: str) -> None:
-    """The statement must fail on exactly one named constraint."""
-    with pytest.raises(IntegrityError) as excinfo:
-        _write(engine, statement, params)
-    assert excinfo.value.orig.__class__.__name__ == error
-    assert excinfo.value.orig.diag.constraint_name == constraint
-
-
-def _expect_trigger(engine, statement: str, params: dict, message: str) -> None:
-    """The statement must be refused by a trigger whose text says why."""
-    with pytest.raises(ProgrammingError) as excinfo:
-        _write(engine, statement, params)
-    assert excinfo.value.orig.__class__.__name__ == "RaiseException"
-    assert message in str(excinfo.value.orig)
-
-
 class TestCheckConstraints:
     def test_a_line_amount_must_be_positive(self, engine):
         entry, _ = _entry(engine)
-        _expect_constraint(
+        expect_constraint(
             engine, _INSERT_LINE, _line_params(entry, 1, amount=0),
             "CheckViolation", "ck_journal_lines_amount_positive",
         )
 
     def test_a_line_direction_must_be_debit_or_credit(self, engine):
         entry, _ = _entry(engine)
-        _expect_constraint(
+        expect_constraint(
             engine, _INSERT_LINE, _line_params(entry, 1, direction="HOLD"),
             "CheckViolation", "ck_journal_lines_direction_values",
         )
 
     def test_a_balance_cannot_fall_below_its_floor(self, engine):
-        _expect_constraint(
+        expect_constraint(
             engine, _INSERT_ACCOUNT,
             {"reference": str(ALICE), "balance": 100, "floor": 200, "status": "ACTIVE"},
             "CheckViolation", "ck_ledger_accounts_balance_above_floor",
         )
 
     def test_a_floor_cannot_be_negative(self, engine):
-        _expect_constraint(
+        expect_constraint(
             engine, _INSERT_ACCOUNT,
             {"reference": str(ALICE), "balance": 1_000, "floor": -1, "status": "ACTIVE"},
             "CheckViolation", "ck_ledger_accounts_min_balance_non_negative",
         )
 
     def test_an_account_status_must_be_one_of_the_known_states(self, engine):
-        _expect_constraint(
+        expect_constraint(
             engine, _INSERT_ACCOUNT,
-            {"reference": str(ALICE), "balance": 1_000, "floor": 0, "status": "FROZEN"},
+            # SUSPENDED was retired: it could not tell a frozen account from a blocked one.
+            {"reference": str(ALICE), "balance": 1_000, "floor": 0, "status": "SUSPENDED"},
             "CheckViolation", "ck_ledger_accounts_status_values",
         )
 
     def test_an_operation_is_exactly_one_outcome(self, engine):
         base = {"operation": str(operation()), "fingerprint": "a" * 64}
-        _expect_constraint(
+        expect_constraint(
             engine, _INSERT_OPERATION,
             {**base, "entry": None, "reason": None, "detail": None},
             "CheckViolation", "ck_posting_operations_exactly_one_outcome",
         )
-        _expect_constraint(
+        expect_constraint(
             engine, _INSERT_OPERATION,
             {**base, "entry": uuid.uuid4(), "reason": "INSUFFICIENT_FUNDS", "detail": "x"},
             "CheckViolation", "ck_posting_operations_exactly_one_outcome",
         )
 
     def test_a_rejection_reason_must_be_one_of_the_published_ones(self, engine):
-        _expect_constraint(
+        expect_constraint(
             engine, _INSERT_OPERATION,
             {
                 "operation": str(operation()),
@@ -169,7 +150,7 @@ class TestCheckConstraints:
 class TestForeignKeys:
     def test_a_line_must_belong_to_an_existing_entry(self, engine):
         _account(engine)
-        _expect_constraint(
+        expect_constraint(
             engine,
             # An explicit time, so it is the entry's existence that is refused
             # (and not a missing value).
@@ -184,7 +165,7 @@ class TestForeignKeys:
         differ from the entry's own time."""
         _account(engine)
         entry, _ = _entry(engine)
-        _expect_constraint(
+        expect_constraint(
             engine,
             "INSERT INTO journal_lines (entry_id, posted_at, line_no, account_reference,"
             " direction, amount) VALUES (:entry, now() - interval '1 second', 1, :account,"
@@ -195,13 +176,13 @@ class TestForeignKeys:
 
     def test_a_line_may_only_touch_a_provisioned_account(self, engine):
         entry, _ = _entry(engine)
-        _expect_constraint(
+        expect_constraint(
             engine, _INSERT_LINE, _line_params(entry, 1, account="990000000000000000"),
             "ForeignKeyViolation", "fk_journal_lines_ledger_accounts_account_reference",
         )
 
     def test_a_posted_operation_must_point_at_an_existing_entry(self, engine):
-        _expect_constraint(
+        expect_constraint(
             engine, _INSERT_OPERATION,
             {
                 "operation": str(operation()),
@@ -216,7 +197,7 @@ class TestForeignKeys:
     def test_an_account_with_history_cannot_be_deleted(self, engine):
         _balanced_entry(engine)
         # PostgreSQL 15+ reports a RESTRICT violation with its own class.
-        _expect_constraint(
+        expect_constraint(
             engine, "DELETE FROM ledger_accounts WHERE reference = :reference",
             {"reference": str(ALICE)},
             "RestrictViolation", "fk_journal_lines_ledger_accounts_account_reference",
@@ -226,7 +207,7 @@ class TestForeignKeys:
 class TestUniques:
     def test_there_is_at_most_one_journal_entry_per_operation(self, engine):
         _, operation_id = _entry(engine)
-        _expect_constraint(
+        expect_constraint(
             engine, _INSERT_ENTRY,
             {"entry": uuid.uuid4(), "operation": operation_id},
             "UniqueViolation", "uq_journal_entries_operation_id",
@@ -240,8 +221,8 @@ class TestUniques:
             "reason": "ACCOUNT_INELIGIBLE",
             "detail": "x",
         }
-        _write(engine, _INSERT_OPERATION, base)
-        _expect_constraint(
+        write(engine, _INSERT_OPERATION, base)
+        expect_constraint(
             engine, _INSERT_OPERATION, base,
             "UniqueViolation", "pk_posting_operations",
         )
@@ -298,7 +279,7 @@ class TestImmutability:
             )
         before = count(engine, table)
 
-        _expect_trigger(engine, statement, {}, f"{table} is immutable")
+        expect_trigger(engine, statement, {}, f"{table} is immutable")
 
         assert count(engine, table) == before
 
@@ -327,13 +308,13 @@ class TestCorrections:
     def test_a_justified_reversal_and_a_justified_adjustment_are_stored(self, engine):
         original, _ = _entry(engine)
 
-        _write(engine, _INSERT_CORRECTION, _correction(reverses=original, reason="sent twice", requested_by="ops"))
-        _write(engine, _INSERT_CORRECTION, _correction(adjusts=original, reason="fee waived", requested_by="ops"))
+        write(engine, _INSERT_CORRECTION, _correction(reverses=original, reason="sent twice", requested_by="ops"))
+        write(engine, _INSERT_CORRECTION, _correction(adjusts=original, reason="fee waived", requested_by="ops"))
 
         assert count(engine, "journal_entries") == 3
 
     def test_a_plain_posting_carries_no_correction_reason(self, engine):
-        _expect_constraint(
+        expect_constraint(
             engine, _INSERT_CORRECTION,
             _correction(reason="why", requested_by="who"),
             "CheckViolation", _JUSTIFIED,
@@ -342,7 +323,7 @@ class TestCorrections:
     def test_an_entry_cannot_both_reverse_and_adjust(self, engine):
         original, _ = _entry(engine)
 
-        _expect_constraint(
+        expect_constraint(
             engine, _INSERT_CORRECTION,
             _correction(reverses=original, adjusts=original, reason="why", requested_by="who"),
             "CheckViolation", _JUSTIFIED,
@@ -356,7 +337,7 @@ class TestCorrections:
         justified = {"reason": "why", "requested_by": "who", column: original}
         justified[missing] = blank
 
-        _expect_constraint(
+        expect_constraint(
             engine, _INSERT_CORRECTION, _correction(**justified), "CheckViolation", _JUSTIFIED
         )
 
@@ -364,14 +345,14 @@ class TestCorrections:
     def test_an_entry_cannot_correct_itself(self, engine, column):
         entry = uuid.uuid4()
 
-        _expect_constraint(
+        expect_constraint(
             engine, _INSERT_CORRECTION,
             _correction(entry=entry, reason="why", requested_by="who", **{column: entry}),
             "CheckViolation", _NOT_ITSELF,
         )
 
     def test_an_adjustment_must_correct_an_entry_that_exists(self, engine):
-        _expect_constraint(
+        expect_constraint(
             engine, _INSERT_CORRECTION,
             _correction(adjusts=uuid.uuid4(), reason="why", requested_by="who"),
             "ForeignKeyViolation", "fk_journal_entries_journal_entries_adjusts_entry_id",
@@ -380,9 +361,9 @@ class TestCorrections:
     def test_an_entry_is_reversed_at_most_once(self, engine):
         original, _ = _entry(engine)
         justified = {"reason": "sent twice", "requested_by": "ops"}
-        _write(engine, _INSERT_CORRECTION, _correction(reverses=original, **justified))
+        write(engine, _INSERT_CORRECTION, _correction(reverses=original, **justified))
 
-        _expect_constraint(
+        expect_constraint(
             engine, _INSERT_CORRECTION,
             _correction(reverses=original, **justified),
             "UniqueViolation", "uq_journal_entries_reverses_entry_id",
@@ -391,9 +372,9 @@ class TestCorrections:
     def test_an_entry_may_be_adjusted_more_than_once(self, engine):
         original, _ = _entry(engine)
         justified = {"reason": "fee waived", "requested_by": "ops"}
-        _write(engine, _INSERT_CORRECTION, _correction(adjusts=original, **justified))
+        write(engine, _INSERT_CORRECTION, _correction(adjusts=original, **justified))
 
-        _write(engine, _INSERT_CORRECTION, _correction(adjusts=original, **justified))
+        write(engine, _INSERT_CORRECTION, _correction(adjusts=original, **justified))
 
         assert count(engine, "journal_entries") == 3
 
@@ -478,7 +459,7 @@ class TestTheSchemaHoldsTheWholeVocabulary:
 
     @pytest.mark.parametrize("normal_balance", [member.value for member in Direction])
     def test_every_normal_balance_can_be_stored(self, engine, normal_balance):
-        _write(
+        write(
             engine,
             "INSERT INTO ledger_accounts (reference, control_code, normal_balance,"
             " currency, balance, status) VALUES (:reference, '2100', :normal_balance,"
@@ -506,7 +487,7 @@ class TestTheSchemaHoldsTheWholeVocabulary:
 
     @pytest.mark.parametrize("reason", [member.value for member in RejectionReason])
     def test_every_rejection_reason_can_be_stored(self, engine, reason):
-        _write(
+        write(
             engine, _INSERT_OPERATION,
             {
                 "operation": str(operation()),
@@ -612,14 +593,16 @@ class TestModelsMatchTheMigration:
                         " WHERE table_schema = 'public' AND table_name IN"
                         " ('ledger_accounts', 'journal_entries', 'journal_lines',"
                         " 'posting_operations', 'reservations',"
-                        " 'reservation_status_history')"
+                        " 'reservation_status_history', 'outbox_events',"
+                        " 'processed_events', 'deferred_account_events')"
                     )
                 ).scalars().all()
                 functions = connection.execute(
                     text(
                         "SELECT count(*) FROM pg_proc WHERE proname IN"
                         " ('ledger_forbid_rewrite', 'ledger_assert_entry_balanced',"
-                        " 'reservations_forbid_rewrite')"
+                        " 'reservations_forbid_rewrite', 'outbox_events_guard',"
+                        " 'deferred_account_events_guard')"
                     )
                 ).scalar_one()
             assert tables == []

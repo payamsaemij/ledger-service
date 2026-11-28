@@ -1,6 +1,7 @@
 """The ledger account repository."""
 
 from collections.abc import Collection
+from uuid import UUID
 
 from sqlalchemy import BigInteger, func, select
 from sqlalchemy.orm import Session
@@ -35,6 +36,16 @@ class SqlAlchemyLedgerAccountRepository:
             return None
         self._loaded[model.reference] = model
         return account_from_model(model)
+
+    def reference_of_bank_account(self, bank_account_id: UUID) -> AccountReference | None:
+        # Only the reference is read: the account's row stays unloaded, so
+        # a later ``get_locked`` in this unit of work really loads it.
+        reference = self._session.scalar(
+            select(LedgerAccountModel.reference).where(
+                LedgerAccountModel.bank_account_id == bank_account_id
+            )
+        )
+        return None if reference is None else AccountReference(reference)
 
     def get_locked(
         self, references: Collection[AccountReference]
@@ -76,6 +87,7 @@ class SqlAlchemyLedgerAccountRepository:
         model.balance = account.balance.amount
         model.reserved = account.reserved.amount
         model.status = account.status.value
+        model.status_changed_at = account.status_changed_at
 
     def journal_balances(self) -> dict[AccountReference, int]:
         totals = self._session.execute(

@@ -1,0 +1,150 @@
+"""The events runtime: what the lifespan starts, and how it stops it.
+
+The Kafka classes are replaced by recorders, so these tests pin the wiring
+— which topic, which group, which handler, and in what order everything
+stops — without a broker. The broker itself is covered by the real-broker
+integration test.
+"""
+
+import asyncio
+
+import pytest
+
+from app.application.ledger.events.account_events import AccountLifecycleHandler
+from app.infrastructure.config import Settings
+from app.infrastructure.db.repositories.outbox_event import SqlAlchemyEventOutbox
+from app.infrastructure.events import (
+    ACCOUNT_EVENTS_CONSUMER_GROUP,
+    ACCOUNT_EVENTS_TOPIC,
+    LEDGER_EVENTS_TOPIC,
+    runtime,
+)
+
+PUBLISHER = "ledger-outbox-publisher"
+
+
+def _settings() -> Settings:
+    return Settings(
+        ledger_db_password="not-a-database-test",
+        service_token="events-runtime-test-service-token-0123456789",
+        kafka_bootstrap_servers="127.0.0.1:29092",
+        # Long enough that no batch is published before the test stops the runtime.
+        outbox_poll_interval_seconds=3600,
+    )
+
+
+class Recorder:
+    """Stands in for a Kafka object the runtime builds, noting what is done to it."""
+
+    def __init__(self, *args, timeline: list, **kwargs) -> None:
+        self.args, self.kwargs = args, kwargs
+        self.timeline = timeline
+
+    def start(self) -> None:
+        self.timeline.append(f"{self.name} started")
+
+    def stop(self) -> None:
+        # Called on the event loop: is the publisher task still running?
+        publisher = [task for task in asyncio.all_tasks() if task.get_name() == PUBLISHER]
+        self.timeline.append(f"consumer stop requested (publisher {'running' if publisher else 'stopped'})")
+
+    def join(self, timeout: float | None = None) -> None:
+        self.timeline.append(f"consumer joined after at most {timeout:.0f}s")
+
+    def is_alive(self) -> bool:
+        return False
+
+    def close(self) -> None:
+        self.timeline.append("broker closed")
+
+
+class StillRunningConsumer(Recorder):
+    def is_alive(self) -> bool:
+        return True
+
+
+def _installed(monkeypatch, consumer_type=Recorder) -> tuple[list, dict[str, Recorder]]:
+    """Replace the Kafka classes with recorders; returns the timeline and what was built."""
+    timeline: list = []
+    built: dict[str, Recorder] = {}
+
+    def consumer(**kwargs) -> Recorder:
+        built["consumer"] = consumer_type(**kwargs, timeline=timeline)
+        built["consumer"].name = "consumer"
+        return built["consumer"]
+
+    def broker(bootstrap_servers: str) -> Recorder:
+        built["broker"] = Recorder(bootstrap_servers, timeline=timeline)
+        built["broker"].name = "broker"
+        return built["broker"]
+
+    monkeypatch.setattr(runtime, "EventConsumerThread", consumer)
+    monkeypatch.setattr(runtime, "KafkaEventBroker", broker)
+    return timeline, built
+
+
+def _run_lifespan(monkeypatch, *, consumer_type=Recorder) -> tuple[list, dict[str, Recorder]]:
+    timeline, built = _installed(monkeypatch, consumer_type)
+
+    async def scenario() -> None:
+        events = runtime.start_events_runtime(_settings(), session_factory=object())
+        await events.stop()
+
+    asyncio.run(scenario())
+    return timeline, built
+
+
+def test_the_runtime_consumes_account_events_in_the_service_own_group(monkeypatch) -> None:
+    _, built = _run_lifespan(monkeypatch)
+
+    consumer = built["consumer"]
+    assert consumer.kwargs["topic"] == ACCOUNT_EVENTS_TOPIC
+    assert consumer.kwargs["group_id"] == ACCOUNT_EVENTS_CONSUMER_GROUP
+    assert consumer.kwargs["bootstrap_servers"] == "127.0.0.1:29092"
+    assert isinstance(consumer.kwargs["handler"].__self__, AccountLifecycleHandler)
+
+
+def test_it_publishes_the_outbox_on_the_ledger_topic_through_the_broker(monkeypatch) -> None:
+    published = {}
+
+    class Publisher:
+        def __init__(self, *, outbox, broker, topic) -> None:
+            published.update(outbox=outbox, broker=broker, topic=topic)
+
+        async def run_forever(self, interval_seconds: float) -> None:
+            await asyncio.sleep(3600)
+
+    monkeypatch.setattr(runtime, "OutboxPublisher", Publisher)
+    session_factory = object()
+    _, built = _installed(monkeypatch)
+
+    async def scenario() -> None:
+        events = runtime.start_events_runtime(_settings(), session_factory=session_factory)
+        await events.stop()
+
+    asyncio.run(scenario())
+
+    assert published["topic"] == LEDGER_EVENTS_TOPIC
+    assert published["broker"] is built["broker"]
+    assert type(published["outbox"]) is SqlAlchemyEventOutbox
+
+
+def test_stopping_ends_the_publisher_first_then_the_consumer_then_the_broker(monkeypatch) -> None:
+    """Both workers open units of work: both must be down before the engine goes."""
+    timeline, _ = _run_lifespan(monkeypatch)
+
+    assert timeline == [
+        "consumer started",
+        "consumer stop requested (publisher stopped)",
+        "consumer joined after at most 10s",
+        "broker closed",
+    ]
+
+
+def test_a_consumer_that_will_not_stop_is_reported_and_left_to_end_with_the_process(
+    monkeypatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    timeline, _ = _run_lifespan(monkeypatch, consumer_type=StillRunningConsumer)
+
+    assert timeline[-2:] == ["consumer joined after at most 10s", "broker closed"]
+    assert "the events consumer did not stop within 10s" in caplog.text

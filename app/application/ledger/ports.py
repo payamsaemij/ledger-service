@@ -1,10 +1,19 @@
 """Ports the use cases depend on (implemented since Issue 7).
 
 The domain defines the repositories; the application layer adds the
-transaction boundary they all share.
+transaction boundary they all share (``UnitOfWork``) — which also opens
+the three event ports that must be written in the same transaction as the
+change they belong to; those, and the publisher's, are defined with the
+event use cases in ``app.application.ledger.events.ports``.
 """
 
 from typing import Protocol, Self
+
+from app.application.ledger.events.ports import (
+    DeferredAccountEvents,
+    EventRecorder,
+    ProcessedEventLog,
+)
 
 # Re-exported: these two errors were defined here until the application got
 # its own ``exceptions`` module, and the unit of work's contract raises them.
@@ -23,16 +32,18 @@ from app.domain.ledger.reservations.repository import ReservationRepository
 class UnitOfWork(Protocol):
     """Transaction boundary of a posting.
 
-    ``accounts``, ``journal``, ``operations`` and ``reservations`` exist only
-    after ``__enter__``; resolve them inside the with-block, never from a
-    unit of work that has exited. Whatever is staged is written together or
-    not at all.
+    The repositories and the event ports exist only after ``__enter__``;
+    resolve them inside the with-block, never from a unit of work that has
+    exited. Whatever is staged is written together or not at all.
     """
 
     accounts: LedgerAccountRepository
     journal: JournalEntryRepository
     operations: PostingOperationRepository
     reservations: ReservationRepository
+    events: EventRecorder
+    inbox: ProcessedEventLog
+    deferred: DeferredAccountEvents
 
     def __enter__(self) -> Self: ...
 
@@ -49,6 +60,5 @@ class UnitOfWork(Protocol):
     def commit(self) -> None: ...
 
     def rollback(self) -> None: ...
-
 
 __all__ = ["ConcurrentUpdateError", "OperationAlreadyRecordedError", "UnitOfWork"]

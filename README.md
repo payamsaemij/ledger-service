@@ -6,7 +6,9 @@ operations, corrections (reversals and adjustments) and reconciliation.
 
 Part of the banking microservices family (`customer-service`,
 `Identity-Service`, `Account-Service`, `Transfer-Service`). PostgreSQL
-(`ledger_db`) is provisioned by the `banking-infra` repository.
+(`ledger_db`) and the Kafka broker are provisioned by the `banking-infra`
+repository; the ledger follows Account Service's account lifecycle through
+Kafka and announces its own events back.
 
 ## Stack
 
@@ -45,7 +47,7 @@ Amounts are integers in Rials, times are UTC.
 
 | Endpoint | Returns |
 |---|---|
-| `GET /api/v1/accounts/{reference}` | the account: control account, normal balance, balance, status |
+| `GET /api/v1/accounts/{reference}` | the account: control account, normal balance, balance, status (its status at Account Service, or `CLOSING`) |
 | `GET /api/v1/accounts/{reference}/balance` | `balance`, `reserved` and `available_balance` |
 | `GET /api/v1/accounts/{reference}/statement?limit=20&cursor=…` | one page of the statement, newest first |
 | `POST /api/v1/reservations` | a new hold (`201`), or the hold a repeated `operation_id` placed (`200`) |
@@ -156,12 +158,90 @@ Interactive documentation: `/docs`.
 - Foreign keys that a transaction satisfies with rows it creates itself are
   `DEFERRABLE`: they are checked at commit, so the order of the statements
   inside the transaction cannot decide whether it succeeds.
+- A ledger account's status is its bank account's status at Account
+  Service; the ledger never changes an account's fate on its own. What each
+  status still allows where the money is, is the ledger's rule (see
+  [What a status allows](#what-a-status-allows)).
 - A correction (a reversal or an adjustment) is a row of `journal_entries`
   like any entry, so it is insert-only under the same trigger. The
   database also insists that a correction is justified, that an entry is
   reversed at most once (`reverses_entry_id` is unique) and that no entry
   corrects itself; the rule that an adjusted entry is reversed only after
   its adjustments is enforced under the account row locks.
+
+## Account lifecycle events (Kafka)
+
+Account Service owns the bank accounts; the ledger keeps the financial
+account behind each of them. The two services talk only through Kafka, in
+the platform's event shape (CONTRACT-C): at-least-once delivery over a
+transactional outbox and inbox, JSON envelopes keyed by the aggregate id.
+Delivery is at-least-once, so the ledger never lets an event have an
+effect twice.
+
+### Consumed — `account.events.v1` (group `ledger-service-account-events`)
+
+| event_type | Effect |
+|---|---|
+| `account.opened` | the ledger provisions the account: filed under its number, born `PENDING_ACTIVATION` at zero, and announced as `ledger.account.provisioned`. An opening it cannot act on (a number that cannot be an account reference) is announced as `ledger.account.provisioning_failed` and not retried |
+| `account.status.changed` | the account's status becomes `new_status`. An event older than the change the account already carries is ignored |
+| any other event_type | remembered, no effect |
+
+Every event is one transaction: its effect, its inbox row and whatever the
+ledger announces are committed together or not at all.
+
+A status event can arrive before the account's opening — the outbox
+publisher retries a failed row later, so order is not guaranteed — and it
+carries no number to file an account under. Such an event waits in
+`deferred_account_events` and is applied, in the order it happened, when
+the opening arrives.
+
+What the ledger does not understand it reports instead of guessing at: a
+malformed envelope, a status it does not know, an opening that contradicts
+what it already holds. The consumer retries the message three times and
+then skips it with an ERROR log line; there is no dead-letter topic yet.
+
+### What a status allows
+
+The account's status is its status at Account Service, carried over
+unchanged, plus one of the ledger's own:
+
+| status | money in | money out | new holds |
+|---|---|---|---|
+| `ACTIVE` | yes | yes | yes |
+| `FROZEN` | yes | no | no |
+| `PENDING_ACTIVATION`, `BLOCKED`, `CLOSED` | no | no | no |
+| `CLOSING` | no | yes | no |
+
+`CLOSING` is the ledger's own status: Account Service closed the bank
+account while funds were still in the ledger. An account closes only with
+nothing left in it, so money can never strand in a closed account; the
+posting that empties a closing account makes it `CLOSED`. Until then money
+may only go out of it, and the ledger announces `ledger.account.closing`.
+
+### Published — `ledger.events.v1` (producer `ledger-service`)
+
+Each event is written to the outbox in the same transaction as the change
+it describes and published afterwards. Its `event_id` is minted when the
+row is written, so a publish that is retried is the same event to every
+consumer.
+
+| event_type | Written when | Payload |
+|---|---|---|
+| `ledger.account.provisioned` | an `account.opened` was provisioned | `{account_id, account_number, control_code}` |
+| `ledger.account.provisioning_failed` | an `account.opened` could not be acted on | `{account_id, account_number, reason}` |
+| `ledger.account.closing` | a bank account was closed with funds still in the ledger | `{account_id, account_number, balance, currency}` |
+
+`KAFKA_BOOTSTRAP_SERVERS` names the broker. `EVENTS_ENABLED=false` switches
+both workers off (tests and CI do); `OUTBOX_POLL_INTERVAL_SECONDS` is how
+often the outbox is published. A broker outage never crashes the service:
+the publisher counts a failed attempt and retries, the consumer reconnects
+with backoff, and events wait in the outbox or on the topic.
+
+A consumer group that has never run starts from the beginning of what the
+topic still holds (seven days), which provisions the accounts opened in
+that window. Accounts opened before the ledger listened — or whose events
+have expired — are not provisioned by replay: a backfill is left for the
+reconciliation work.
 
 ## Tests
 
@@ -176,7 +256,9 @@ and `ledger_db_test_api_<pid>`; override with `LEDGER_TEST_DB` and
 `LEDGER_TEST_DB_API`), migrates it and drops it again when the run
 finishes; the real `ledger_db` is never touched. The API suite runs the
 real application against its scratch database with a test-only service
-token.
+token. One integration module also needs the Kafka of `banking-infra`
+(`KAFKA_BOOTSTRAP_SERVERS`); it is skipped, with a clear reason, when no
+broker is reachable, and it uses a topic and consumer groups of its own.
 
 ## Migrations
 

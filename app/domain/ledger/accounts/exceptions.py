@@ -35,9 +35,11 @@ class AccountCurrencyMismatchError(AccountError):
 
 
 class InactiveAccountError(AccountError):
+    """The account's status does not let money move through it this way."""
+
     def __init__(self, reference: str, status: str) -> None:
         super().__init__(
-            f"account {reference!r} is {status}; only ACTIVE accounts accept postings"
+            f"account {reference!r} is {status} and does not accept this movement"
         )
 
 
@@ -82,9 +84,13 @@ class AccountNotProvisionedError(AccountError):
         super().__init__(f"account {reference!r} is not provisioned in the ledger")
 
 
-class NonZeroBalanceCloseError(AccountError):
-    def __init__(self, reference: str, balance: int) -> None:
+class StaleAccountStatusError(AccountError):
+    """A reported status change is older than the one the account already carries."""
+
+    def __init__(self, reference: str, status: str, reported: str) -> None:
         super().__init__(
-            f"account {reference!r} cannot close with balance {balance};"
-            " move the funds first"
+            f"account {reference!r} is already {status}; a change to {reported}"
+            " dated before that is stale"
         )
+        self.status = status
+        self.reported = reported

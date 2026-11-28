@@ -1,0 +1,187 @@
+"""EventConsumerThread — the loop around the delivery, with a fake consumer in place of Kafka.
+
+These tests pin what the thread does around the delivery policy: it
+handles what the topic gives in order, retries a failed message before the
+rest of its batch, stops when asked, and reconnects — with backoff — when
+the broker is down. The broker itself is covered by the real-broker test.
+"""
+
+import logging
+from types import SimpleNamespace
+
+from kafka.structs import TopicPartition
+
+from app.infrastructure.events.consumer import EventConsumerThread
+
+PARTITION = TopicPartition("account.events.v1", 0)
+LOGGER = "app.infrastructure.events.consumer"
+
+
+def _message(offset: int) -> SimpleNamespace:
+    """A message whose payload says its own offset."""
+    return SimpleNamespace(
+        topic="account.events.v1", partition=0, offset=offset, value=b'{"n": %d}' % offset
+    )
+
+
+class FakeConsumer:
+    """Hands out the given batches, one per poll; after that, nothing."""
+
+    def __init__(self, batches: list[list], *, fails_polls: int = 0) -> None:
+        self._batches = iter(batches)
+        self._fails_polls = fails_polls
+        self.commits = 0
+        self.sought: list[int] = []
+        self.closed = False
+
+    def poll(self, timeout_ms: int = 0, max_records: int | None = None) -> dict:
+        if self._fails_polls:
+            self._fails_polls -= 1
+            raise ConnectionError("broker went away")
+        try:
+            batch = next(self._batches)
+        except StopIteration:
+            return {}
+        return {PARTITION: batch}
+
+    def commit(self) -> None:
+        self.commits += 1
+
+    def seek(self, partition, offset: int) -> None:
+        self.sought.append(offset)
+
+    def close(self, autocommit: bool = True) -> None:
+        self.closed = True
+
+
+def _thread(handler, consumers: list[FakeConsumer], *, connect=None) -> EventConsumerThread:
+    """A consumer thread whose broker is the given consumers, one per connection."""
+    connections = iter(consumers)
+    return EventConsumerThread(
+        bootstrap_servers="not used here",
+        group_id="ledger-service-account-events-test",
+        topic="account.events.v1",
+        handler=handler,
+        base_backoff_seconds=0,
+        retry_pause_seconds=0,
+        connect=connect or (lambda: next(connections)),
+    )
+
+
+def _run(thread: EventConsumerThread) -> None:
+    thread.start()
+    thread.join(timeout=5)
+    assert not thread.is_alive(), "the consumer thread did not stop"
+
+
+def test_it_handles_what_the_topic_gives_in_order_and_stops_when_asked() -> None:
+    handled, thread = [], None
+
+    def handler(message) -> None:
+        handled.append(message["n"])
+        if message["n"] == 3:
+            thread.stop()
+
+    consumer = FakeConsumer([[_message(1), _message(2)], [_message(3)]])
+    thread = _thread(handler, [consumer])
+
+    _run(thread)
+
+    assert handled == [1, 2, 3]
+    assert (consumer.commits, consumer.sought, consumer.closed) == (3, [], True)
+
+
+def test_a_failed_message_is_retried_before_the_rest_of_its_batch() -> None:
+    """The batch was fetched already when its first message failed. The rest
+    is dropped and comes back behind the retry: nothing is handled ahead of
+    the message the broker will give next."""
+    handled, thread = [], None
+
+    def handler(message) -> None:
+        handled.append(message["n"])
+        if message["n"] == 3:
+            thread.stop()
+        if message["n"] == 1 and handled.count(1) == 1:
+            raise RuntimeError("database connection lost")
+
+    batch = [_message(1), _message(2), _message(3)]
+    consumer = FakeConsumer([batch, batch])
+    # Only a failure of the consumer itself may reconnect: one connection is given.
+    thread = _thread(handler, [consumer])
+
+    _run(thread)
+
+    assert handled == [1, 1, 2, 3]
+    assert consumer.sought == [1]
+    assert consumer.commits == 3  # the failed delivery committed nothing
+
+
+def test_nothing_after_a_stop_is_handled_even_if_it_was_already_fetched() -> None:
+    handled, thread = [], None
+
+    def handler(message) -> None:
+        handled.append(message["n"])
+        if message["n"] == 2:
+            thread.stop()
+
+    consumer = FakeConsumer([[_message(1), _message(2), _message(3)]])
+    thread = _thread(handler, [consumer])
+
+    _run(thread)
+
+    assert handled == [1, 2]
+    assert (consumer.commits, consumer.closed) == (2, True)
+
+
+def test_a_broker_that_is_down_at_start_is_retried_with_backoff(caplog) -> None:
+    handled, thread, connections = [], None, []
+
+    def connect() -> FakeConsumer:
+        connections.append(1)
+        if len(connections) < 3:
+            raise ConnectionError("broker down")
+        return consumer
+
+    def handler(message) -> None:
+        handled.append(message["n"])
+        thread.stop()
+
+    consumer = FakeConsumer([[_message(1)]])
+    thread = _thread(handler, [], connect=connect)
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        _run(thread)
+
+    assert (len(connections), handled) == (3, [1])
+    assert caplog.text.count("kafka consumer connect failed") == 2
+
+
+def test_a_broker_failure_in_the_loop_reconnects_and_carries_on(caplog) -> None:
+    handled, thread = [], None
+
+    def handler(message) -> None:
+        handled.append(message["n"])
+        thread.stop()
+
+    first = FakeConsumer([], fails_polls=1)
+    second = FakeConsumer([[_message(1)]])
+    thread = _thread(handler, [first, second])
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        _run(thread)
+
+    assert handled == [1]
+    assert (first.closed, second.closed) == (True, True)
+    assert "kafka consumer loop failed" in caplog.text
+
+
+def test_a_thread_stopped_before_it_starts_never_touches_the_broker() -> None:
+    connections = []
+    thread = _thread(
+        lambda message: None, [], connect=lambda: connections.append(1) or FakeConsumer([])
+    )
+
+    thread.stop()
+    thread.run()  # synchronously: nothing should happen at all
+
+    assert connections == []

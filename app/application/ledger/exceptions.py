@@ -29,3 +29,26 @@ class ConcurrentUpdateError(Exception):
 
 class InvalidStatementCursorError(ValueError):
     """The cursor is not one this service issued (or not a cursor at all)."""
+
+
+class ConflictingAccountEventError(Exception):
+    """An event contradicts what the ledger already holds.
+
+    A bank account filed under another number, or a number already filed for
+    another bank account. The ledger neither guesses nor overwrites: the
+    event is left unrecorded, so the consumer reports it and a person sorts
+    it out.
+    """
+
+
+class MalformedEventError(ValueError):
+    """An inbound message is not a well-formed event envelope.
+
+    Whatever its shape — not a JSON object, a field missing, an unsupported
+    ``schema_version``, a value of the wrong kind — it can never be
+    processed, so nothing is recorded for it: the consumer reports it after
+    its retries instead of keeping it.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"malformed event: {reason}")

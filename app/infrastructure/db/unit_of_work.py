@@ -1,10 +1,11 @@
 """SQLAlchemy unit of work — one database transaction around a posting.
 
-Repository attributes exist only after ``__enter__`` (they are bound to the
-session opened there); resolve them inside the with-block, never from a unit
-of work that has already exited. Whatever the repositories staged is flushed
-and committed together by ``commit``; leaving the block any other way rolls
-it back, so a posting can never be half-written.
+The repositories and the event ports exist only after ``__enter__`` (they
+are bound to the session opened there); resolve them inside the with-block,
+never from a unit of work that has already exited. Whatever they staged is
+flushed and committed together by ``commit``; leaving the block any other
+way rolls it back, so a posting can never be half-written, and an event is
+never announced or remembered without the change it belongs to.
 
 Error translation (the application layer must not see SQLAlchemy): when the
 commit hits the operation-id uniqueness, the caller learns it lost a race
@@ -23,9 +24,12 @@ from sqlalchemy.orm.exc import StaleDataError
 from app.application.ledger.exceptions import ConcurrentUpdateError, OperationAlreadyRecordedError
 from app.application.ledger.ports import UnitOfWork
 from app.infrastructure.db.repositories import (
+    SqlAlchemyDeferredAccountEvents,
+    SqlAlchemyEventRecorder,
     SqlAlchemyJournalEntryRepository,
     SqlAlchemyLedgerAccountRepository,
     SqlAlchemyPostingOperationRepository,
+    SqlAlchemyProcessedEvents,
     SqlAlchemyReservationRepository,
 )
 
@@ -57,6 +61,9 @@ class SqlAlchemyUnitOfWork(UnitOfWork):
         self.journal = SqlAlchemyJournalEntryRepository(self._session)
         self.operations = SqlAlchemyPostingOperationRepository(self._session)
         self.reservations = SqlAlchemyReservationRepository(self._session)
+        self.events = SqlAlchemyEventRecorder(self._session)
+        self.inbox = SqlAlchemyProcessedEvents(self._session)
+        self.deferred = SqlAlchemyDeferredAccountEvents(self._session)
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:

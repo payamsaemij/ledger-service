@@ -44,7 +44,8 @@ LEDGER_ROLE = "ledger_user"
 #: statement, so the foreign keys between them never interfere).
 ALL_TABLES = (
     "ledger_accounts, journal_entries, journal_lines, posting_operations,"
-    " reservations, reservation_status_history"
+    " reservations, reservation_status_history,"
+    " outbox_events, processed_events, deferred_account_events"
 )
 
 
@@ -106,6 +107,9 @@ def scratch_suite(
     os.environ["LEDGER_DB_NAME"] = test_db_name
     os.environ["LEDGER_DB_USER"] = LEDGER_ROLE
     os.environ["LEDGER_DB_PASSWORD"] = _ledger_db_password(infra_env)
+    # No test may join the service's own Kafka consumer group or publish on
+    # its topic: the event workers stay off unless a test starts them itself.
+    os.environ["EVENTS_ENABLED"] = "false"
     for key, value in (extra_env or {}).items():
         os.environ[key] = value
     return Settings(), test_db_name
@@ -183,14 +187,8 @@ def balance(engine: Engine, reference: AccountReference) -> int:
 
 def count(engine: Engine, table: str) -> int:
     """Row count of one of the suite's tables (test isolation checks)."""
-    if table not in {
-        "ledger_accounts",
-        "journal_entries",
-        "journal_lines",
-        "posting_operations",
-        "reservations",
-        "reservation_status_history",
-    }:
+    # Only the suite's own tables may be named here: the count is unchecked SQL.
+    if table not in {name.strip() for name in ALL_TABLES.split(",")}:
         raise ValueError(f"not a suite table: {table!r}")
     with engine.connect() as connection:
         return int(connection.execute(text(f"SELECT count(*) FROM {table}")).scalar_one())
