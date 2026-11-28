@@ -16,9 +16,20 @@ _CODE_PATTERN = re.compile(r"^[1-5]\d{3}$")
 
 #: Control codes that dynamic (subledger/pseudo) references map onto.
 CASH_CONTROL = "1100"
+LOANS_CONTROL = "1200"
 CUSTOMER_DEPOSITS_CONTROL = "2100"
 EXTERNAL_RAIL_CONTROL = "2300"
 FEE_INCOME_CONTROL = "4100"
+INTEREST_INCOME_CONTROL = "4200"
+
+#: Where each of the ledger's own accounts aggregates to.
+_OWN_ACCOUNT_CONTROLS: dict[str, str] = {
+    "CASH": CASH_CONTROL,
+    "LOANS": LOANS_CONTROL,
+    "EXTERNAL-SETTLEMENT": EXTERNAL_RAIL_CONTROL,
+    "FEE-INCOME": FEE_INCOME_CONTROL,
+    "INTEREST-INCOME": INTEREST_INCOME_CONTROL,
+}
 
 
 
@@ -120,14 +131,10 @@ class ChartOfAccounts:
         """The control account a dynamic reference aggregates into.
 
         Customer subledger accounts (in-bank numbers) aggregate into the
-        deposits control; the pseudo accounts map to their own controls.
+        deposits control; the ledger's own accounts map to their own controls.
         """
         if reference.is_pseudo():
-            if reference == AccountReference.fee_income():
-                return self.require_active(FEE_INCOME_CONTROL)
-            if reference == AccountReference.cash():
-                return self.require_active(CASH_CONTROL)
-            return self.require_active(EXTERNAL_RAIL_CONTROL)
+            return self.require_active(_OWN_ACCOUNT_CONTROLS[str(reference)])
         return self.require_active(CUSTOMER_DEPOSITS_CONTROL)
 
 
@@ -139,6 +146,12 @@ def default_chart() -> ChartOfAccounts:
             ChartAccount(
                 "1100",
                 "Cash and Due from Banks",
+                AccountClassification.ASSET,
+                parent_code="1000",
+            ),
+            ChartAccount(
+                LOANS_CONTROL,
+                "Loans and Advances to Customers",
                 AccountClassification.ASSET,
                 parent_code="1000",
             ),
@@ -160,6 +173,12 @@ def default_chart() -> ChartOfAccounts:
             ChartAccount(
                 FEE_INCOME_CONTROL,
                 "Fee Income",
+                AccountClassification.INCOME,
+                parent_code="4000",
+            ),
+            ChartAccount(
+                INTEREST_INCOME_CONTROL,
+                "Interest Income",
                 AccountClassification.INCOME,
                 parent_code="4000",
             ),

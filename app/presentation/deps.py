@@ -15,9 +15,11 @@ from fastapi.security import APIKeyHeader
 from sqlalchemy.orm import Session
 
 from app.application.ledger.ports import UnitOfWork
-from app.domain.ledger import AccountReference, OperationId
+from app.domain.ledger import AccountReference, JournalLine, Money, OperationId
+from app.domain.ledger.value_objects.currency import Currency
 from app.infrastructure.config import Settings
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
+from app.presentation.schemas.journal import JournalLineRequest
 
 #: Named in the OpenAPI document, so every protected endpoint shows it.
 _service_token = APIKeyHeader(
@@ -71,6 +73,15 @@ def parse_account_reference(value: str) -> AccountReference:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(error)
         ) from error
+
+
+def parse_journal_line(request: JournalLineRequest) -> JournalLine:
+    """One leg of the journal entry a caller sends (422 when its account cannot be one)."""
+    return JournalLine(
+        parse_account_reference(request.account_reference),
+        request.direction,
+        Money(request.amount, Currency.IRR),
+    )
 
 
 def parse_operation_id(value: str) -> OperationId:

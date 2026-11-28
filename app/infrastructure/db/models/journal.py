@@ -20,7 +20,14 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from app.domain.ledger import PostingKind
 from app.infrastructure.db.models.base import Base
+
+#: Every kind of the bank's operations an entry can book, taken from the
+#: domain's own list so the constraint cannot fall behind it (the migration
+#: keeps a frozen copy, as a migration must). ``kind`` is NULL for an entry
+#: that books none of them in particular.
+POSTING_KIND_VALUES = ", ".join(f"'{kind.value}'" for kind in PostingKind)
 
 
 class JournalEntryModel(Base):
@@ -64,6 +71,9 @@ class JournalEntryModel(Base):
             " AND (adjusts_entry_id IS NULL OR adjusts_entry_id <> entry_id)",
             name="does_not_correct_itself",
         ),
+        CheckConstraint(
+            f"kind IS NULL OR kind IN ({POSTING_KIND_VALUES})", name="kind_values"
+        ),
     )
 
     entry_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
@@ -84,6 +94,9 @@ class JournalEntryModel(Base):
     # posting; see ``correction_is_justified``).
     reason: Mapped[str | None] = mapped_column(Text)
     requested_by: Mapped[str | None] = mapped_column(String(128))
+    # Which of the bank's operations the entry books (a transfer, a loan
+    # disbursement, ...); NULL for a plain posting.
+    kind: Mapped[str | None] = mapped_column(String(24))
     lines: Mapped[list[JournalLineModel]] = relationship(
         order_by="JournalLineModel.line_no", lazy="selectin"
     )

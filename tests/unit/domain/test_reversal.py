@@ -16,6 +16,7 @@ from app.domain.ledger import (
     JournalLine,
     Money,
     OperationId,
+    PostingKind,
     ReversalOfReversalError,
 )
 
@@ -200,6 +201,24 @@ def test_an_entry_cannot_correct_itself() -> None:
             reason="why",
             requested_by="who",
         )
+
+
+def test_a_reversal_books_the_same_operation_as_the_entry_it_undoes() -> None:
+    transfer = JournalEntry.post(
+        OperationId("t:execute"),
+        _transfer().lines,
+        kind=PostingKind.TRANSFER,
+    )
+
+    reversal = JournalEntry.reverse(
+        transfer, OperationId("t:reverse"), reason="sent twice", requested_by="ops"
+    )
+    untyped = JournalEntry.reverse(
+        _transfer(), OperationId("u:reverse"), reason="sent twice", requested_by="ops"
+    )
+
+    assert reversal.kind is PostingKind.TRANSFER
+    assert untyped.kind is None  # an entry that books no operation undoes to no operation
 
 
 def test_stamping_keeps_the_correction() -> None:

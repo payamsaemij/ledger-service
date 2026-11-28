@@ -2,7 +2,8 @@
 
 One row per financial identity the ledger moves money for: customer
 deposit subledger accounts (in-bank numbers) and the ledger's own
-accounts (cash, fee income, external settlements in transit).
+accounts (cash, loans, settlements in transit, fee income, interest
+income) — see ``app.domain.ledger.journal.booking`` for who may move them.
 
 How a journal line moves a balance (the rule that matters most here):
 ``balance`` is the account's OWN quantity — what the customer owns, what
@@ -180,8 +181,8 @@ class LedgerAccount:
         step, so an account can never carry a normal balance that
         contradicts its control account.
 
-        One of the ledger's own accounts (cash, fee income, the settlement
-        rail) is ACTIVE from the start. A bank account is born
+        One of the ledger's own accounts (cash, loans, the fee and interest
+        income, ...) is ACTIVE from the start. A bank account is born
         PENDING_ACTIVATION, as Account Service opened it, and its later
         statuses arrive as that service's events; nothing else can be
         provisioned.

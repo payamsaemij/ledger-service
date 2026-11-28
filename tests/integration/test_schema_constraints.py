@@ -14,7 +14,7 @@ from alembic.config import Config
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 
-from app.domain.ledger import Direction, LedgerAccountStatus, RejectionReason
+from app.domain.ledger import Direction, LedgerAccountStatus, PostingKind, RejectionReason
 from app.infrastructure.db.models import Base
 from tests.support.database import count
 from tests.support.ledger import ALICE, BOB, operation
@@ -28,6 +28,10 @@ _INSERT_ACCOUNT = (
 _INSERT_ENTRY = (
     "INSERT INTO journal_entries (entry_id, operation_id, currency, posted_at)"
     " VALUES (:entry, :operation, 'IRR', now())"
+)
+_INSERT_ENTRY_OF_A_KIND = (
+    "INSERT INTO journal_entries (entry_id, operation_id, currency, posted_at, kind)"
+    " VALUES (:entry, :operation, 'IRR', now(), :kind)"
 )
 _ENTRY_POSTED_AT = "(SELECT posted_at FROM journal_entries WHERE entry_id = :entry)"
 _INSERT_LINE = (
@@ -118,6 +122,13 @@ class TestCheckConstraints:
             # SUSPENDED was retired: it could not tell a frozen account from a blocked one.
             {"reference": str(ALICE), "balance": 1_000, "floor": 0, "status": "SUSPENDED"},
             "CheckViolation", "ck_ledger_accounts_status_values",
+        )
+
+    def test_an_entry_kind_must_be_one_of_the_known_operations(self, engine):
+        expect_constraint(
+            engine, _INSERT_ENTRY_OF_A_KIND,
+            {"entry": uuid.uuid4(), "operation": str(operation()), "kind": "WITHDRAWAL"},
+            "CheckViolation", "ck_journal_entries_kind_values",
         )
 
     def test_an_operation_is_exactly_one_outcome(self, engine):
@@ -264,6 +275,7 @@ class TestImmutability:
             ("DELETE FROM posting_operations", "posting_operations"),
             ("UPDATE journal_entries SET reason = 'rewritten'", "journal_entries"),
             ("UPDATE journal_entries SET requested_by = 'someone else'", "journal_entries"),
+            ("UPDATE journal_entries SET kind = 'LOAN_REPAYMENT'", "journal_entries"),
         ],
     )
     def test_posted_history_and_outcomes_are_insert_only(self, engine, statement, table):
@@ -484,6 +496,15 @@ class TestTheSchemaHoldsTheWholeVocabulary:
             )
 
         assert count(engine, "journal_lines") == 2
+
+    @pytest.mark.parametrize("kind", [member.value for member in PostingKind])
+    def test_every_posting_kind_can_be_stored(self, engine, kind):
+        write(
+            engine, _INSERT_ENTRY_OF_A_KIND,
+            {"entry": uuid.uuid4(), "operation": str(operation()), "kind": kind},
+        )
+
+        assert count(engine, "journal_entries") == 1
 
     @pytest.mark.parametrize("reason", [member.value for member in RejectionReason])
     def test_every_rejection_reason_can_be_stored(self, engine, reason):

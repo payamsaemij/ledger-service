@@ -11,6 +11,9 @@ from app.application.ledger.maintenance.expire_reservations import (
     ExpireReservationsHandler,
     run_reservation_sweep,
 )
+from app.application.ledger.maintenance.provision_own_accounts import (
+    ProvisionOwnAccountsHandler,
+)
 from app.infrastructure.config import Settings
 from app.infrastructure.db.engine import create_db_engine, create_session_factory
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
@@ -28,10 +31,23 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     application.state.engine = engine
     application.state.session_factory = create_session_factory(engine)
 
+    def uow_factory() -> SqlAlchemyUnitOfWork:
+        """A unit of work of the service's own (never of a request)."""
+        return SqlAlchemyUnitOfWork(application.state.session_factory)
+
     with engine.connect() as connection:
         database = connection.execute(text("SELECT current_database()")).scalar_one()
         version = connection.execute(text("SHOW server_version")).scalar_one()
     print(f"[startup] database connected: {database} (postgres {version})")
+
+    # Before anything is answered: the ledger's own accounts (cash, loans,
+    # settlements in transit, fee income, interest income) are what every
+    # other account is posted against, and nothing opens them but this.
+    # Several instances starting at once is safe — each opens the ones that
+    # are missing, and finds the rest — and a database that cannot be
+    # written here stops the start, as an unreadable one did above.
+    opened = ProvisionOwnAccountsHandler(uow_factory()).handle()
+    print(f"[startup] own accounts present ({len(opened)} opened)")
 
     # Holds whose time has passed are ended by a periodic sweep. Every write
     # on an account ends that account's lapsed holds itself, so the sweep is
@@ -41,9 +57,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     if settings.reservation_sweep_enabled:
         sweep = asyncio.create_task(
             run_reservation_sweep(
-                ExpireReservationsHandler(
-                    lambda: SqlAlchemyUnitOfWork(application.state.session_factory)
-                ),
+                ExpireReservationsHandler(uow_factory),
                 settings.reservation_sweep_interval_seconds,
             )
         )
@@ -101,8 +115,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             {
                 "name": "operations",
                 "description": (
-                    "What the ledger answers for an operation, and undoing one"
-                    " (a reversal). Internal service API: requires the"
+                    "The bank's operations as other services post them (transfers,"
+                    " loan disbursements and repayments), what the ledger recorded"
+                    " under an operation id, and correcting a posted entry (a"
+                    " reversal, an adjustment). Internal service API: requires the"
                     " X-Service-Token header."
                 ),
             },

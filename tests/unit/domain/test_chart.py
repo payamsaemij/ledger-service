@@ -15,6 +15,7 @@ from app.domain.ledger import (
     InactiveChartAccountError,
     UnknownChartAccountError,
     default_chart,
+    own_accounts,
 )
 
 
@@ -47,6 +48,38 @@ def test_control_for_pseudo_accounts() -> None:
     assert cash.code == CASH_CONTROL
     # The bank's own cash is an asset: it grows by debit.
     assert cash.classification.normal_balance.value == "DEBIT"
+
+
+def test_lending_own_accounts_are_an_asset_and_an_income() -> None:
+    chart = default_chart()
+    # The bank's loans are an asset: they grow by debit. Interest is income.
+    loans = chart.control_for(AccountReference.loans())
+    assert (loans.code, loans.classification.normal_balance.value) == ("1200", "DEBIT")
+    interest = chart.control_for(AccountReference.interest_income())
+    assert (interest.code, interest.classification.normal_balance.value) == ("4200", "CREDIT")
+
+
+def test_every_own_account_has_an_active_control_in_the_default_chart() -> None:
+    """Provisioning maps each own account onto its control: none may be missing."""
+    chart = default_chart()
+
+    assert [str(reference) for reference in own_accounts()] == [
+        "CASH",
+        "LOANS",
+        "EXTERNAL-SETTLEMENT",
+        "FEE-INCOME",
+        "INTEREST-INCOME",
+    ]
+    for reference in own_accounts():
+        assert reference.is_pseudo()
+        assert chart.control_for(reference).is_active
+        assert chart.control_for(reference).classification == {
+            "CASH": AccountClassification.ASSET,
+            "LOANS": AccountClassification.ASSET,
+            "EXTERNAL-SETTLEMENT": AccountClassification.LIABILITY,
+            "FEE-INCOME": AccountClassification.INCOME,
+            "INTEREST-INCOME": AccountClassification.INCOME,
+        }[str(reference)]
 
 
 def test_duplicate_codes_rejected() -> None:

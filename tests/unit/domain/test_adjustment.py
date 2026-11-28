@@ -16,6 +16,7 @@ from app.domain.ledger import (
     JournalLine,
     Money,
     OperationId,
+    PostingKind,
     RequestFingerprint,
     TooFewLinesError,
     UnbalancedJournalError,
@@ -126,6 +127,22 @@ def test_a_reversal_cannot_be_adjusted() -> None:
 
     with pytest.raises(AdjustmentOfReversalError):
         _adjust(reversal, *_waive_the_fee())
+
+
+def test_an_adjustment_books_the_same_operation_as_the_entry_it_corrects() -> None:
+    transfer = JournalEntry.post(
+        OperationId("t:execute"), _transfer().lines, kind=PostingKind.TRANSFER
+    )
+
+    adjustment = JournalEntry.adjust(
+        transfer,
+        OperationId("t:adjust"),
+        list(_waive_the_fee()),
+        reason="the fee was waived",
+        requested_by="ops",
+    )
+
+    assert adjustment.kind is PostingKind.TRANSFER
 
 
 def test_an_adjustment_can_correct_an_earlier_adjustment() -> None:

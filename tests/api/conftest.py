@@ -5,6 +5,11 @@ deployed (real lifespan, real routers, real unit of work, real service
 token check) against this suite's own scratch database, created, migrated
 and dropped by ``tests.support.database``.
 
+After each test every table is emptied and the ledger's own accounts are
+opened again, as the application opens them when it starts: each test then
+begins from what a started service leaves behind, whichever test ran
+before it.
+
 The service token the app validates is a test-only value injected through
 the environment before ``Settings`` is snapshotted; tests send it in the
 ``X-Service-Token`` header (``tests.support.api`` holds it and the paths).
@@ -17,6 +22,9 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.application.ledger.maintenance.provision_own_accounts import (
+    ProvisionOwnAccountsHandler,
+)
 from app.infrastructure.db.engine import build_db_url, create_db_engine, create_session_factory
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 from app.main import create_app
@@ -72,6 +80,7 @@ def uow_factory(session_factory):
 
 
 @pytest.fixture(autouse=True)
-def _clean_tables(maintenance_engine):
+def _clean_tables(maintenance_engine, uow_factory):
     yield
     empty_all_tables(maintenance_engine, TEST_DB_NAME)
+    ProvisionOwnAccountsHandler(uow_factory()).handle()

@@ -32,8 +32,9 @@ from app.domain.ledger import (
     StatementSlice,
     default_chart,
     net_movement,
+    own_accounts,
 )
-from tests.support.ledger import ALICE, BOB, CASH, FEE, RAIL
+from tests.support.ledger import ALICE, BOB
 from tests.support.world import fund
 
 
@@ -161,6 +162,12 @@ class _Accounts:
 
     def save(self, account: LedgerAccount) -> None:
         self.add(account)
+
+    def add_if_absent(self, account: LedgerAccount) -> bool:
+        if account.reference in self._store.accounts:
+            return False
+        self.add(account)
+        return True
 
     def reference_of_bank_account(self, bank_account_id: UUID) -> AccountReference | None:
         return next(
@@ -468,7 +475,7 @@ def funded_world(balances: dict[AccountReference, int]) -> World:
     and funded through the journal."""
     chart = default_chart()
     store = InMemoryStore()
-    for reference in (ALICE, BOB, FEE, RAIL, CASH, *balances):
+    for reference in (ALICE, BOB, *own_accounts(), *balances):
         store.accounts[reference] = LedgerAccount.provision(reference, chart)
 
     def make_handler() -> PostJournalHandler:

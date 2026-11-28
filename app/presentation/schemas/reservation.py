@@ -12,9 +12,10 @@ from uuid import UUID
 from pydantic import BaseModel, Field, field_validator
 
 from app.application.ledger.posting import PostingVerdict
-from app.domain.ledger import Direction, Reservation, ReservationStatus
+from app.domain.ledger import Reservation, ReservationStatus
 from app.domain.ledger.value_objects.currency import Currency
 from app.domain.ledger.value_objects.operation_id import OPERATION_ID_PATTERN
+from app.presentation.schemas.journal import JournalLineRequest
 
 
 class ReservationCreateRequest(BaseModel):
@@ -44,14 +45,6 @@ class ReservationCreateRequest(BaseModel):
         if value.utcoffset() is None:
             raise ValueError("expires_at must carry a time zone")
         return value.astimezone(UTC)
-
-
-class JournalLineRequest(BaseModel):
-    """One leg of the journal entry a capture posts."""
-
-    account_reference: str = Field(min_length=1, max_length=64)
-    direction: Direction
-    amount: int = Field(strict=True, gt=0, description="Rials. Always positive.")
 
 
 class ReservationCaptureRequest(BaseModel):

@@ -4,11 +4,16 @@ from collections.abc import Collection
 from uuid import UUID
 
 from sqlalchemy import BigInteger, func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app.domain.ledger.accounts.account import LedgerAccount
 from app.domain.ledger.value_objects.account_reference import AccountReference
-from app.infrastructure.db.mappers.account import account_from_model, account_to_model
+from app.infrastructure.db.mappers.account import (
+    account_from_model,
+    account_to_model,
+    account_values,
+)
 from app.infrastructure.db.models.account import LedgerAccountModel
 from app.infrastructure.db.models.journal import JournalLineModel
 from app.infrastructure.db.repositories.sql import _signed_amount
@@ -29,6 +34,22 @@ class SqlAlchemyLedgerAccountRepository:
         model = account_to_model(account)
         self._loaded[model.reference] = model
         self._session.add(model)
+
+    def add_if_absent(self, account: LedgerAccount) -> bool:
+        """Store ``account`` unless one with its reference is stored already.
+
+        One statement decides and inserts, so two units of work provisioning
+        the same account cannot both create it — and neither of them fails:
+        the second simply finds nothing to do. The account that is there
+        already is neither read nor locked, let alone changed.
+        """
+        inserted = self._session.scalars(
+            insert(LedgerAccountModel)
+            .values(**account_values(account))
+            .on_conflict_do_nothing(index_elements=[LedgerAccountModel.reference])
+            .returning(LedgerAccountModel.reference)
+        ).one_or_none()
+        return inserted is not None
 
     def get(self, reference: AccountReference) -> LedgerAccount | None:
         model = self._session.get(LedgerAccountModel, str(reference))

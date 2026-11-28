@@ -22,17 +22,11 @@ from app.application.ledger.commands.reserve_funds import ReserveFundsCommand, R
 from app.application.ledger.ports import UnitOfWork
 from app.application.ledger.posting import PostingVerdict
 from app.application.ledger.queries.get_reservation import GetReservationHandler
-from app.domain.ledger import (
-    AccountReference,
-    JournalLine,
-    Money,
-    OperationId,
-)
+from app.domain.ledger import AccountReference, Money, OperationId
 from app.domain.ledger.value_objects.currency import Currency
-from app.presentation.deps import get_uow, parse_account_reference, require_service_token
+from app.presentation.deps import get_uow, parse_journal_line, require_service_token
 from app.presentation.schemas.reservation import (
     CaptureRead,
-    JournalLineRequest,
     ReservationCaptureRequest,
     ReservationCreateRequest,
     ReservationRead,
@@ -96,7 +90,7 @@ def capture_reservation(
     reservation answers ``200`` with the first capture's outcome and posts
     nothing again.
     """
-    lines = tuple(_journal_line(request) for request in payload.lines)
+    lines = tuple(parse_journal_line(request) for request in payload.lines)
     result = CaptureReservationHandler(uow).handle(
         CaptureReservationCommand(reservation_id, lines)
     )
@@ -123,11 +117,3 @@ def release_reservation(
         reservation_id, reason=payload.reason
     )
     return to_reservation_read(result.reservation)
-
-
-def _journal_line(request: JournalLineRequest) -> JournalLine:
-    return JournalLine(
-        parse_account_reference(request.account_reference),
-        request.direction,
-        Money(request.amount, Currency.IRR),
-    )

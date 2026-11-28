@@ -11,6 +11,7 @@ import uuid
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from enum import Enum
 from typing import Self
 from uuid import UUID
 
@@ -30,6 +31,20 @@ from app.domain.ledger.value_objects.account_reference import AccountReference
 from app.domain.ledger.value_objects.direction import Direction
 from app.domain.ledger.value_objects.money import Money
 from app.domain.ledger.value_objects.operation_id import OperationId
+
+
+class PostingKind(str, Enum):
+    """Which of the bank's operations a posted entry books.
+
+    A reversal or an adjustment carries the kind of the entry it corrects.
+    An entry that books none of them in particular — the capture of a hold,
+    say — has none.
+    """
+
+    TRANSFER = "TRANSFER"
+    EXTERNAL_TRANSFER = "EXTERNAL_TRANSFER"
+    LOAN_DISBURSEMENT = "LOAN_DISBURSEMENT"
+    LOAN_REPAYMENT = "LOAN_REPAYMENT"
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +75,8 @@ class JournalEntry:
     - lines reference accounts BY VALUE (no cross-aggregate object refs)
     - a correction (a reversal or an adjustment) names exactly one earlier
       entry, and says why it was made and who asked for it
+    - ``kind`` says which of the bank's operations the entry books, when it
+      books one
     """
 
     entry_id: UUID
@@ -74,6 +91,9 @@ class JournalEntry:
     #: carries neither.
     reason: str | None = None
     requested_by: str | None = None
+    #: Which of the bank's operations this entry books; ``None`` when it
+    #: books none of them in particular.
+    kind: PostingKind | None = None
 
     def __post_init__(self) -> None:
         if len(self.lines) < 2:
@@ -130,20 +150,23 @@ class JournalEntry:
         operation_id: OperationId,
         lines: tuple[JournalLine, ...] | list[JournalLine],
         *,
+        kind: PostingKind | None = None,
         entry_id: UUID | None = None,
         posted_at: datetime | None = None,
     ) -> Self:
         """Mint a posted entry; ids and timestamps default to fresh values.
 
-        A plain posting. One that undoes or corrects an earlier entry is
-        made with ``reverse`` or ``adjust``: they link it to that entry and
-        make it say why it was made and who asked for it.
+        A plain posting. One that books one of the bank's operations says
+        which (``kind``, see ``booking``). One that undoes or corrects an
+        earlier entry is made with ``reverse`` or ``adjust``: they link it
+        to that entry and make it say why it was made and who asked for it.
         """
         return cls(
             entry_id=entry_id or uuid.uuid4(),
             operation_id=operation_id,
             lines=tuple(lines),
             posted_at=posted_at or datetime.now(UTC),
+            kind=kind,
         )
 
     @classmethod
@@ -163,7 +186,8 @@ class JournalEntry:
         side, in the same order — so the reversal is balanced by
         construction and the original keeps its place in the history
         untouched. ``reason`` and ``requested_by`` say why it was reversed
-        and who asked for it; they are kept with the entry forever.
+        and who asked for it; they are kept with the entry forever. The
+        reversal books the same operation as the entry it undoes.
 
         A reversal is never itself reversed: one that should not have been
         made is corrected by posting the original entry again.
@@ -178,6 +202,7 @@ class JournalEntry:
             reverses_entry_id=original.entry_id,
             reason=_text_or_none(reason),
             requested_by=_text_or_none(requested_by),
+            kind=original.kind,
         )
 
     @classmethod
@@ -197,7 +222,8 @@ class JournalEntry:
         An adjustment can undo part of an entry, complete it or move an
         amount between the accounts the entry touched. It may not bring in
         an account the original never touched: that is a new posting, not
-        a correction of this one.
+        a correction of this one. It books the same operation as the entry
+        it corrects.
         """
         if original.is_reversal:
             raise AdjustmentOfReversalError(original.entry_id)
@@ -213,6 +239,7 @@ class JournalEntry:
             adjusts_entry_id=original.entry_id,
             reason=_text_or_none(reason),
             requested_by=_text_or_none(requested_by),
+            kind=original.kind,
         )
 
     def stamped(self, posted_at: datetime) -> Self:
