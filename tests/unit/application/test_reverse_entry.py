@@ -41,7 +41,18 @@ from app.domain.ledger import (
     UnknownOperationError,
     apply_entry,
 )
-from tests.support.ledger import ALICE, BOB, CASH, FEE, irr, line, operation, transfer_lines
+from tests.support.ledger import (
+    ALICE,
+    BOB,
+    CASH,
+    FEE,
+    active,
+    blocked,
+    irr,
+    line,
+    operation,
+    transfer_lines,
+)
 from tests.unit.application.fakes import InMemoryUnitOfWork, World
 
 NOW = datetime.now(UTC)
@@ -204,10 +215,10 @@ class TestAnEntryIsReversedOnce:
     def test_a_refused_reversal_leaves_the_entry_reversible(self, world: World) -> None:
         """A refusal is recorded under ITS operation id; another attempt may succeed."""
         original = _post(world)
-        world.store.accounts[BOB] = world.store.accounts[BOB].suspend()
+        world.store.accounts[BOB] = blocked(world.store.accounts[BOB])
         assert _reverse(world, original).verdict is PostingVerdict.ACCOUNT_INELIGIBLE
 
-        world.store.accounts[BOB] = world.store.accounts[BOB].reactivate()
+        world.store.accounts[BOB] = active(world.store.accounts[BOB])
         result = _reverse(world, original)
 
         assert result.verdict is PostingVerdict.POSTED
@@ -387,9 +398,9 @@ class TestWhatTheAccountsAllow:
 
         assert (again.verdict, again.replayed) == (PostingVerdict.INSUFFICIENT_FUNDS, True)
 
-    def test_a_suspended_account_refuses_the_whole_reversal(self, world: World) -> None:
+    def test_a_blocked_account_refuses_the_whole_reversal(self, world: World) -> None:
         original = _post(world)
-        world.store.accounts[FEE] = world.store.accounts[FEE].suspend()
+        world.store.accounts[FEE] = blocked(world.store.accounts[FEE])
 
         result = _reverse(world, original)
 

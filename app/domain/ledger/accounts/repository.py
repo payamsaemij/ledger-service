@@ -6,6 +6,7 @@ implementation is in the persistence layer and never leaks back.
 
 from collections.abc import Collection
 from typing import Protocol
+from uuid import UUID
 
 from app.domain.ledger.accounts.account import LedgerAccount
 from app.domain.ledger.value_objects.account_reference import AccountReference
@@ -15,6 +16,17 @@ class LedgerAccountRepository(Protocol):
     def add(self, account: LedgerAccount) -> None: ...
 
     def get(self, reference: AccountReference) -> LedgerAccount | None: ...
+
+    def reference_of_bank_account(self, bank_account_id: UUID) -> AccountReference | None:
+        """Which ledger account belongs to a bank account (``None`` when none does).
+
+        Account Service names an account by its id there, and so do its
+        events: this is how the ledger learns which of its accounts an
+        event talks about. It is a light read — nothing is locked and the
+        account is not loaded. A use case that means to change the account
+        loads it again with ``get_locked``.
+        """
+        ...
 
     def get_locked(
         self, references: Collection[AccountReference]

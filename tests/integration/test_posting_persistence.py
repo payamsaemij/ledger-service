@@ -28,7 +28,17 @@ from app.domain.ledger import (
     apply_entry,
 )
 from tests.support.database import balance, count
-from tests.support.ledger import ALICE, BOB, CASH, FEE, irr, line, operation, transfer_lines
+from tests.support.ledger import (
+    ALICE,
+    BOB,
+    CASH,
+    FEE,
+    blocked,
+    irr,
+    line,
+    operation,
+    transfer_lines,
+)
 from tests.support.world import open_world, unfunded
 
 
@@ -251,7 +261,7 @@ class TestAccounts:
 
         with uow_factory() as uow:
             alice = uow.accounts.get_locked({ALICE})[ALICE]
-            uow.accounts.save(alice.suspend())
+            uow.accounts.save(blocked(alice))
             uow.commit()
 
         with engine.connect() as connection:
@@ -259,7 +269,7 @@ class TestAccounts:
                 text("SELECT status, version FROM ledger_accounts WHERE reference = :reference"),
                 {"reference": str(ALICE)},
             ).one()
-        assert row == ("SUSPENDED", before + 1)
+        assert row == ("BLOCKED", before + 1)
 
     def test_get_locked_returns_only_what_exists(self, uow_factory):
         open_world(uow_factory)

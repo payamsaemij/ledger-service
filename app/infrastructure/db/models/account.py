@@ -8,6 +8,7 @@ from sqlalchemy import (
     BigInteger,
     CheckConstraint,
     DateTime,
+    Index,
     Integer,
     String,
     Uuid,
@@ -18,7 +19,10 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.infrastructure.db.models.base import Base
 
-ACCOUNT_STATUS_VALUES = "'ACTIVE', 'SUSPENDED', 'CLOSED'"
+#: Every status an account can have, in the order of ``LedgerAccountStatus``.
+ACCOUNT_STATUS_VALUES = (
+    "'PENDING_ACTIVATION', 'ACTIVE', 'FROZEN', 'BLOCKED', 'CLOSED', 'CLOSING'"
+)
 
 
 class LedgerAccountModel(Base):
@@ -44,6 +48,14 @@ class LedgerAccountModel(Base):
         # Held money is not spendable: what a posting or a new hold leaves
         # AVAILABLE must stay above the floor.
         CheckConstraint("balance - reserved >= min_balance", name="balance_above_floor"),
+        # One ledger account per bank account. The ledger's own accounts,
+        # and accounts no event provisioned, carry no bank-account id.
+        Index(
+            "uq_ledger_accounts_bank_account_id",
+            "bank_account_id",
+            unique=True,
+            postgresql_where=text("bank_account_id IS NOT NULL"),
+        ),
     )
 
     reference: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -53,11 +65,15 @@ class LedgerAccountModel(Base):
     balance: Mapped[int] = mapped_column(BigInteger)
     reserved: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
     min_balance: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
-    # Longest status value is "SUSPENDED" (9 characters).
-    status: Mapped[str] = mapped_column(String(16))
+    # Longest status value is "PENDING_ACTIVATION" (18 characters).
+    status: Mapped[str] = mapped_column(String(24))
     # Cross-service reference (the Account Service bank-account id): a UUID
     # column, deliberately NO foreign key.
     bank_account_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    # When Account Service last set the status (the moment the lifecycle
+    # event that set it happened). An event older than this is stale. NULL
+    # for an account no lifecycle event has moved.
+    status_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Optimistic locking of the balance projection. The domain does not own
     # the counter, so the mapper's own incrementing generator is used.
     version: Mapped[int] = mapped_column(Integer, server_default=text("0"))

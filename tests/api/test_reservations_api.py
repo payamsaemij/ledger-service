@@ -29,7 +29,7 @@ from app.domain.ledger.currency import Currency
 from app.main import create_app
 from tests.api.conftest import SUITE_SETTINGS
 from tests.support.api import ACCOUNTS, AUTH, RESERVATIONS
-from tests.support.ledger import ALICE, BOB, CASH, FEE, line, operation
+from tests.support.ledger import ALICE, BOB, CASH, FEE, blocked, line, operation
 from tests.support.world import open_world
 
 IN_AN_HOUR = datetime.now(UTC) + timedelta(hours=1)
@@ -516,18 +516,18 @@ class TestTheServiceSweepsOnItsOwn:
 
 
 
-class TestASuspendedAccount:
-    def test_a_suspended_account_takes_no_new_holds(self, uow_factory, client) -> None:
+class TestABlockedAccount:
+    def test_a_blocked_account_takes_no_new_holds(self, uow_factory, client) -> None:
         open_world(uow_factory, {})
         _deposit(uow_factory, 1_000_000)
         with uow_factory() as uow:
             account = uow.accounts.get_locked({ALICE})[ALICE]
-            uow.accounts.save(account.suspend())
+            uow.accounts.save(blocked(account))
             uow.commit()
 
         response = _place(client)
 
         assert response.status_code == 422
-        assert "SUSPENDED" in response.json()["detail"]
+        assert "BLOCKED" in response.json()["detail"]
         reported = _balance(client)
-        assert (reported["status"], reported["reserved"]) == ("SUSPENDED", 0)
+        assert (reported["status"], reported["reserved"]) == ("BLOCKED", 0)

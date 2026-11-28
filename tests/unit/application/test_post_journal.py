@@ -23,6 +23,7 @@ from tests.support.ledger import (
     CASH,
     FEE,
     RAIL,
+    blocked,
     irr,
     line,
     operation,
@@ -132,8 +133,8 @@ def test_an_unknown_destination_is_account_ineligible(world: World) -> None:
     assert _balance(world, ALICE) == irr(1_000_000)
 
 
-def test_a_suspended_account_refuses_the_whole_posting(world: World) -> None:
-    world.store.accounts[BOB] = world.store.accounts[BOB].suspend()
+def test_a_blocked_account_refuses_the_whole_posting(world: World) -> None:
+    world.store.accounts[BOB] = blocked(world.store.accounts[BOB])
 
     result = world.handler.handle(PostJournalCommand(operation(), transfer_lines()))
 

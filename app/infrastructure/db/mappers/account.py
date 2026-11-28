@@ -19,6 +19,7 @@ def account_to_model(account: LedgerAccount) -> LedgerAccountModel:
         min_balance=account.min_balance.amount,
         status=account.status.value,
         bank_account_id=account.bank_account_id,
+        status_changed_at=account.status_changed_at,
     )
 
 
@@ -37,4 +38,5 @@ def account_from_model(model: LedgerAccountModel) -> LedgerAccount:
         min_balance=Money(model.min_balance, currency),
         status=LedgerAccountStatus(model.status),
         bank_account_id=model.bank_account_id,
+        status_changed_at=model.status_changed_at,
     )
