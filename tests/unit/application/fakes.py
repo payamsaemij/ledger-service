@@ -161,6 +161,20 @@ class _Journal:
                 return entry
         return None
 
+    def reversal_of(self, entry_id: UUID) -> JournalEntry | None:
+        return next(
+            (entry for entry in self._store.entries.values() if entry.reverses_entry_id == entry_id),
+            None,
+        )
+
+    def open_adjustments_of(self, entry_id: UUID) -> tuple[JournalEntry, ...]:
+        reversed_entries = {entry.reverses_entry_id for entry in self._store.entries.values()}
+        return tuple(
+            entry
+            for entry in sorted(self._store.entries.values(), key=lambda entry: (entry.posted_at, entry.entry_id))
+            if entry.adjusts_entry_id == entry_id and entry.entry_id not in reversed_entries
+        )
+
     def statement_slice(
         self,
         reference: AccountReference,

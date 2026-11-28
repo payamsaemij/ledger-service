@@ -10,10 +10,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
 
-from app.application.ledger.commands.post_journal import PostingVerdict
 from app.application.ledger.exceptions import OperationAlreadyRecordedError
 from app.application.ledger.expiry import expire_due_holds
 from app.application.ledger.ports import UnitOfWork
+from app.application.ledger.posting import PostingVerdict
 from app.domain.ledger import (
     AccountNotProvisionedError,
     CaptureExceedsHoldError,

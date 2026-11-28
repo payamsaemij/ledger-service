@@ -16,6 +16,9 @@ def entry_to_model(entry: JournalEntry) -> JournalEntryModel:
         currency=entry.lines[0].amount.currency.value,
         posted_at=entry.posted_at,
         reverses_entry_id=entry.reverses_entry_id,
+        adjusts_entry_id=entry.adjusts_entry_id,
+        reason=entry.reason,
+        requested_by=entry.requested_by,
         lines=[
             JournalLineModel(
                 line_no=number,
@@ -45,4 +48,7 @@ def entry_from_model(model: JournalEntryModel) -> JournalEntry:
         ),
         posted_at=model.posted_at,
         reverses_entry_id=model.reverses_entry_id,
+        adjusts_entry_id=model.adjusts_entry_id,
+        reason=model.reason,
+        requested_by=model.requested_by,
     )

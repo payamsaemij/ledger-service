@@ -33,6 +33,11 @@ _INSERT_LINE = (
     "INSERT INTO journal_lines (entry_id, posted_at, line_no, account_reference, direction,"
     " amount) VALUES (:entry, " + _ENTRY_POSTED_AT + ", :line_no, :account, :direction, :amount)"
 )
+_INSERT_CORRECTION = (
+    "INSERT INTO journal_entries (entry_id, operation_id, currency, posted_at,"
+    " reverses_entry_id, adjusts_entry_id, reason, requested_by)"
+    " VALUES (:entry, :operation, 'IRR', now(), :reverses, :adjusts, :reason, :requested_by)"
+)
 _INSERT_OPERATION = (
     "INSERT INTO posting_operations (operation_id, request_fingerprint, recorded_at,"
     " journal_entry_id, rejection_reason, rejection_detail)"
@@ -276,6 +281,8 @@ class TestImmutability:
             ("UPDATE posting_operations SET rejection_detail = 'rewritten'", "posting_operations"),
             ("UPDATE posting_operations SET journal_entry_id = NULL, rejection_reason = 'ACCOUNT_INELIGIBLE'", "posting_operations"),
             ("DELETE FROM posting_operations", "posting_operations"),
+            ("UPDATE journal_entries SET reason = 'rewritten'", "journal_entries"),
+            ("UPDATE journal_entries SET requested_by = 'someone else'", "journal_entries"),
         ],
     )
     def test_posted_history_and_outcomes_are_insert_only(self, engine, statement, table):
@@ -294,6 +301,101 @@ class TestImmutability:
         _expect_trigger(engine, statement, {}, f"{table} is immutable")
 
         assert count(engine, table) == before
+
+
+_JUSTIFIED = "ck_journal_entries_correction_is_justified"
+_NOT_ITSELF = "ck_journal_entries_does_not_correct_itself"
+
+
+def _correction(**overrides) -> dict:
+    """Parameters of one entry row; by default a plain posting."""
+    params = {
+        "entry": uuid.uuid4(),
+        "operation": str(operation()),
+        "reverses": None,
+        "adjusts": None,
+        "reason": None,
+        "requested_by": None,
+    }
+    return {**params, **overrides}
+
+
+class TestCorrections:
+    """A reversal or an adjustment is an entry row like any other; these tests
+    pin what the DATABASE insists on before it stores one."""
+
+    def test_a_justified_reversal_and_a_justified_adjustment_are_stored(self, engine):
+        original, _ = _entry(engine)
+
+        _write(engine, _INSERT_CORRECTION, _correction(reverses=original, reason="sent twice", requested_by="ops"))
+        _write(engine, _INSERT_CORRECTION, _correction(adjusts=original, reason="fee waived", requested_by="ops"))
+
+        assert count(engine, "journal_entries") == 3
+
+    def test_a_plain_posting_carries_no_correction_reason(self, engine):
+        _expect_constraint(
+            engine, _INSERT_CORRECTION,
+            _correction(reason="why", requested_by="who"),
+            "CheckViolation", _JUSTIFIED,
+        )
+
+    def test_an_entry_cannot_both_reverse_and_adjust(self, engine):
+        original, _ = _entry(engine)
+
+        _expect_constraint(
+            engine, _INSERT_CORRECTION,
+            _correction(reverses=original, adjusts=original, reason="why", requested_by="who"),
+            "CheckViolation", _JUSTIFIED,
+        )
+
+    @pytest.mark.parametrize("column", ["reverses", "adjusts"])
+    @pytest.mark.parametrize("missing", ["reason", "requested_by"])
+    @pytest.mark.parametrize("blank", [None, "", "   "])
+    def test_a_correction_must_say_why_and_for_whom(self, engine, column, missing, blank):
+        original, _ = _entry(engine)
+        justified = {"reason": "why", "requested_by": "who", column: original}
+        justified[missing] = blank
+
+        _expect_constraint(
+            engine, _INSERT_CORRECTION, _correction(**justified), "CheckViolation", _JUSTIFIED
+        )
+
+    @pytest.mark.parametrize("column", ["reverses", "adjusts"])
+    def test_an_entry_cannot_correct_itself(self, engine, column):
+        entry = uuid.uuid4()
+
+        _expect_constraint(
+            engine, _INSERT_CORRECTION,
+            _correction(entry=entry, reason="why", requested_by="who", **{column: entry}),
+            "CheckViolation", _NOT_ITSELF,
+        )
+
+    def test_an_adjustment_must_correct_an_entry_that_exists(self, engine):
+        _expect_constraint(
+            engine, _INSERT_CORRECTION,
+            _correction(adjusts=uuid.uuid4(), reason="why", requested_by="who"),
+            "ForeignKeyViolation", "fk_journal_entries_journal_entries_adjusts_entry_id",
+        )
+
+    def test_an_entry_is_reversed_at_most_once(self, engine):
+        original, _ = _entry(engine)
+        justified = {"reason": "sent twice", "requested_by": "ops"}
+        _write(engine, _INSERT_CORRECTION, _correction(reverses=original, **justified))
+
+        _expect_constraint(
+            engine, _INSERT_CORRECTION,
+            _correction(reverses=original, **justified),
+            "UniqueViolation", "uq_journal_entries_reverses_entry_id",
+        )
+
+    def test_an_entry_may_be_adjusted_more_than_once(self, engine):
+        original, _ = _entry(engine)
+        justified = {"reason": "fee waived", "requested_by": "ops"}
+        _write(engine, _INSERT_CORRECTION, _correction(adjusts=original, **justified))
+
+        _write(engine, _INSERT_CORRECTION, _correction(adjusts=original, **justified))
+
+        assert count(engine, "journal_entries") == 3
 
 
 class TestBalanceGuard:

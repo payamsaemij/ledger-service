@@ -17,10 +17,10 @@ from app.application.ledger.commands.capture_reservation import (
     CaptureReservationCommand,
     CaptureReservationHandler,
 )
-from app.application.ledger.commands.post_journal import PostingVerdict
 from app.application.ledger.commands.release_reservation import ReleaseReservationHandler
 from app.application.ledger.commands.reserve_funds import ReserveFundsCommand, ReserveFundsHandler
 from app.application.ledger.ports import UnitOfWork
+from app.application.ledger.posting import PostingVerdict
 from app.application.ledger.queries.get_reservation import GetReservationHandler
 from app.domain.ledger import (
     AccountReference,

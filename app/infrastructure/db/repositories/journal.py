@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from sqlalchemy import and_, func, select, true
+from sqlalchemy import and_, exists, func, select, true
 from sqlalchemy.orm import Session
 
 from app.domain.ledger.journal.journal import JournalEntry
@@ -42,6 +42,23 @@ class SqlAlchemyJournalEntryRepository:
             )
         )
         return None if model is None else entry_from_model(model)
+
+    def reversal_of(self, entry_id: UUID) -> JournalEntry | None:
+        model = self._session.scalar(
+            select(JournalEntryModel).where(JournalEntryModel.reverses_entry_id == entry_id)
+        )
+        return None if model is None else entry_from_model(model)
+
+    def open_adjustments_of(self, entry_id: UUID) -> tuple[JournalEntry, ...]:
+        # An adjustment is "open" while no entry reverses it.
+        reversal = JournalEntryModel.__table__.alias("reversal")
+        still_open = ~exists().where(reversal.c.reverses_entry_id == JournalEntryModel.entry_id)
+        models = self._session.scalars(
+            select(JournalEntryModel)
+            .where(JournalEntryModel.adjusts_entry_id == entry_id, still_open)
+            .order_by(JournalEntryModel.posted_at, JournalEntryModel.entry_id)
+        )
+        return tuple(entry_from_model(model) for model in models)
 
     def statement_slice(
         self,

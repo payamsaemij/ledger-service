@@ -77,10 +77,11 @@ def test_reversal_link_is_carried() -> None:
         _operation(),
         [_line("A", Direction.DEBIT, 10), _line("B", Direction.CREDIT, 10)],
     )
-    reversal = JournalEntry.post(
+    reversal = JournalEntry.reverse(
+        original,
         OperationId("fixed-op:reverse"),
-        [_line("B", Direction.DEBIT, 10), _line("A", Direction.CREDIT, 10)],
-        reverses_entry_id=original.entry_id,
+        reason="posted twice",
+        requested_by="operator-7",
     )
     assert reversal.reverses_entry_id == original.entry_id
     assert reversal.signed_total() == 0

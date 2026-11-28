@@ -7,4 +7,5 @@ TEST_SERVICE_TOKEN = "ledger-api-test-service-token-0123456789abcdef"
 AUTH = {"X-Service-Token": TEST_SERVICE_TOKEN}
 
 ACCOUNTS = "/api/v1/accounts"
+OPERATIONS = "/api/v1/operations"
 RESERVATIONS = "/api/v1/reservations"

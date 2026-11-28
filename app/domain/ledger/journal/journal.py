@@ -1,9 +1,10 @@
 """The journal aggregate: entries and their immutable lines.
 
-A posted entry is accounting EVIDENCE — it is never edited or deleted;
-corrections are new reversing entries (Issue 11). The entry is the
-transactional boundary: it is created valid (balanced, positive lines,
-single currency) or not at all.
+A posted entry is accounting EVIDENCE — it is never edited or deleted. A
+mistake is corrected with a NEW entry that names the one it corrects and
+says why: a reversal undoes an entry in full, an adjustment corrects part
+of it. The entry is the transactional boundary: it is created valid
+(balanced, positive lines, single currency) or not at all.
 """
 
 import uuid
@@ -14,7 +15,13 @@ from typing import Self
 from uuid import UUID
 
 from app.domain.ledger.journal.exceptions import (
+    AdjustmentOfReversalError,
+    AdjustmentOutsideOriginalError,
+    CorrectionReasonRequiredError,
+    CorrectionRequesterRequiredError,
+    JournalError,
     MixedCurrencyJournalError,
+    ReversalOfReversalError,
     TooFewLinesError,
     UnbalancedJournalError,
     ZeroAmountLineError,
@@ -37,6 +44,10 @@ class JournalLine:
         if not self.amount.is_positive():
             raise ZeroAmountLineError()
 
+    def mirrored(self) -> JournalLine:
+        """The same movement on the other side: what undoes this line."""
+        return JournalLine(self.account, self.direction.opposite, self.amount)
+
 
 @dataclass(frozen=True, slots=True)
 class JournalEntry:
@@ -47,13 +58,22 @@ class JournalEntry:
     - all lines share one currency
     - total debits == total credits (per currency)
     - lines reference accounts BY VALUE (no cross-aggregate object refs)
+    - a correction (a reversal or an adjustment) names exactly one earlier
+      entry, and says why it was made and who asked for it
     """
 
     entry_id: UUID
     operation_id: OperationId
     lines: tuple[JournalLine, ...]
     posted_at: datetime
+    #: The entry this one reverses in full, when it is a reversal.
     reverses_entry_id: UUID | None = None
+    #: The entry this one corrects, when it is an adjustment.
+    adjusts_entry_id: UUID | None = None
+    #: Why the correction was made, and who asked for it. A plain posting
+    #: carries neither.
+    reason: str | None = None
+    requested_by: str | None = None
 
     def __post_init__(self) -> None:
         if len(self.lines) < 2:
@@ -75,6 +95,34 @@ class JournalEntry:
                     Money(debits[currency], currency),  # type: ignore[arg-type]
                     Money(credits[currency], currency),  # type: ignore[arg-type]
                 )
+        self._require_a_whole_correction()
+
+    def _require_a_whole_correction(self) -> None:
+        """A correction names one earlier entry and is justified; a plain posting is neither."""
+        reverses, adjusts = self.reverses_entry_id, self.adjusts_entry_id
+        if reverses is None and adjusts is None:
+            if self.reason is not None or self.requested_by is not None:
+                raise JournalError(
+                    f"entry {self.entry_id} gives a reason for correcting an entry,"
+                    " but corrects none"
+                )
+            return
+        if reverses is not None and adjusts is not None:
+            raise JournalError(f"entry {self.entry_id} cannot both reverse and adjust an entry")
+        if self.entry_id in (reverses, adjusts):
+            raise JournalError(f"entry {self.entry_id} cannot correct itself")
+        if not self.reason or not self.reason.strip():
+            raise CorrectionReasonRequiredError()
+        if not self.requested_by or not self.requested_by.strip():
+            raise CorrectionRequesterRequiredError()
+
+    @property
+    def is_reversal(self) -> bool:
+        return self.reverses_entry_id is not None
+
+    @property
+    def is_adjustment(self) -> bool:
+        return self.adjusts_entry_id is not None
 
     @classmethod
     def post(
@@ -82,17 +130,89 @@ class JournalEntry:
         operation_id: OperationId,
         lines: tuple[JournalLine, ...] | list[JournalLine],
         *,
-        reverses_entry_id: UUID | None = None,
         entry_id: UUID | None = None,
         posted_at: datetime | None = None,
     ) -> Self:
-        """Mint a posted entry; ids and timestamps default to fresh values."""
+        """Mint a posted entry; ids and timestamps default to fresh values.
+
+        A plain posting. One that undoes or corrects an earlier entry is
+        made with ``reverse`` or ``adjust``: they link it to that entry and
+        make it say why it was made and who asked for it.
+        """
         return cls(
             entry_id=entry_id or uuid.uuid4(),
             operation_id=operation_id,
             lines=tuple(lines),
             posted_at=posted_at or datetime.now(UTC),
-            reverses_entry_id=reverses_entry_id,
+        )
+
+    @classmethod
+    def reverse(
+        cls,
+        original: JournalEntry,
+        operation_id: OperationId,
+        *,
+        reason: str,
+        requested_by: str,
+        entry_id: UUID | None = None,
+        posted_at: datetime | None = None,
+    ) -> Self:
+        """The entry that undoes ``original`` in full.
+
+        Every line is mirrored — the same account and amount on the other
+        side, in the same order — so the reversal is balanced by
+        construction and the original keeps its place in the history
+        untouched. ``reason`` and ``requested_by`` say why it was reversed
+        and who asked for it; they are kept with the entry forever.
+
+        A reversal is never itself reversed: one that should not have been
+        made is corrected by posting the original entry again.
+        """
+        if original.is_reversal:
+            raise ReversalOfReversalError(original.entry_id)
+        return cls(
+            entry_id=entry_id or uuid.uuid4(),
+            operation_id=operation_id,
+            lines=tuple(line.mirrored() for line in original.lines),
+            posted_at=posted_at or datetime.now(UTC),
+            reverses_entry_id=original.entry_id,
+            reason=_text_or_none(reason),
+            requested_by=_text_or_none(requested_by),
+        )
+
+    @classmethod
+    def adjust(
+        cls,
+        original: JournalEntry,
+        operation_id: OperationId,
+        lines: tuple[JournalLine, ...] | list[JournalLine],
+        *,
+        reason: str,
+        requested_by: str,
+        entry_id: UUID | None = None,
+        posted_at: datetime | None = None,
+    ) -> Self:
+        """An entry that corrects ``original``: the caller's lines, on its accounts only.
+
+        An adjustment can undo part of an entry, complete it or move an
+        amount between the accounts the entry touched. It may not bring in
+        an account the original never touched: that is a new posting, not
+        a correction of this one.
+        """
+        if original.is_reversal:
+            raise AdjustmentOfReversalError(original.entry_id)
+        touched = {line.account for line in original.lines}
+        outside = sorted(str(line.account) for line in lines if line.account not in touched)
+        if outside:
+            raise AdjustmentOutsideOriginalError(original.entry_id, outside)
+        return cls(
+            entry_id=entry_id or uuid.uuid4(),
+            operation_id=operation_id,
+            lines=tuple(lines),
+            posted_at=posted_at or datetime.now(UTC),
+            adjusts_entry_id=original.entry_id,
+            reason=_text_or_none(reason),
+            requested_by=_text_or_none(requested_by),
         )
 
     def stamped(self, posted_at: datetime) -> Self:
@@ -126,3 +246,8 @@ class JournalEntry:
 
     def lines_for(self, account: AccountReference) -> tuple[JournalLine, ...]:
         return tuple(line for line in self.lines if line.account == account)
+
+
+def _text_or_none(text: str | None) -> str | None:
+    """Blank text is no text at all."""
+    return text.strip() if text and text.strip() else None

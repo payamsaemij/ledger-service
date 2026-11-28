@@ -2,7 +2,7 @@
 
 The authoritative financial record of the banking platform: double-entry
 journal, ledger accounts, authoritative balances, idempotent financial
-operations, reversals and reconciliation.
+operations, corrections (reversals and adjustments) and reconciliation.
 
 Part of the banking microservices family (`customer-service`,
 `Identity-Service`, `Account-Service`, `Transfer-Service`). PostgreSQL
@@ -52,6 +52,7 @@ Amounts are integers in Rials, times are UTC.
 | `GET /api/v1/reservations/{reservation_id}` | the reservation and, if it ended, how |
 | `POST /api/v1/reservations/{reservation_id}/capture` | posts a journal entry that takes the held funds |
 | `POST /api/v1/reservations/{reservation_id}/release` | lifts the hold; nothing moves |
+| `POST /api/v1/operations/{operation_id}/reverse` | the outcome of undoing, in full, the entry posted under that operation |
 
 The statement is paged with a cursor, not an offset: pass the page's
 `next_cursor` to read further back. Every line carries `balance_after`,
@@ -89,6 +90,47 @@ account, a cursor this service did not issue, a `limit` outside 1–100, a
 hold larger than what is available, a capture entry that does not balance
 or takes more than was held).
 
+### Reversals and adjustments
+
+A posted entry is never edited or deleted. A mistake is corrected with a
+NEW entry that names the one it corrects and says why it was made and who
+asked for it; the reason and the requester stay with the correcting entry
+forever.
+
+- **Reversal.** Undoes an entry in full: every line is mirrored (the same
+  account and amount on the other side), so the books end up as they were
+  before the entry was posted. The reversal is checked against what each
+  account has available, like any posting: money that has been spent
+  since cannot be taken back, and that refusal is recorded as the
+  operation's final outcome. An entry is reversed at most once, a
+  reversal is never itself reversed (a wrong one is corrected by posting
+  the entry again), and an entry that has adjustments is reversed only
+  after they are.
+- **Adjustment.** Corrects part of an entry — a fee given back, a
+  shortfall completed — with lines of the caller's choosing, on the
+  accounts of the entry it corrects only. Anything else is a new posting,
+  not an adjustment. Adjustments are posted with `PostAdjustmentHandler`
+  and have no endpoint yet.
+
+Reversing is idempotent per the caller's `operation_id` (in the body; the
+operation being reversed is in the path). A retried request answers
+`DUPLICATE` with the first outcome; the same id used for another entry is
+refused, never answered as a duplicate. Every `200` carries a `result`
+the caller maps — `POSTED`, `DUPLICATE`, `INSUFFICIENT_FUNDS` or
+`ACCOUNT_INELIGIBLE` — because only an answer that reached the caller
+says what happened.
+
+The operations API keeps each status code to one meaning, because its
+callers map them: `404` nothing was posted under the operation; `409` the
+entry is already reversed (callers read every `409` as "already done");
+`422` anything else the ledger refuses — an operation id reused for
+another request, a reversal of a reversal, an entry that still has
+adjustments, a missing reason or requester.
+
+Reversals and adjustments are for authenticated internal services (the
+`X-Service-Token`): each must say who asked for it (`requested_by`) and
+why (`reason`). Role-based authorization is not part of this service yet.
+
 Interactive documentation: `/docs`.
 
 ## Design notes
@@ -114,6 +156,12 @@ Interactive documentation: `/docs`.
 - Foreign keys that a transaction satisfies with rows it creates itself are
   `DEFERRABLE`: they are checked at commit, so the order of the statements
   inside the transaction cannot decide whether it succeeds.
+- A correction (a reversal or an adjustment) is a row of `journal_entries`
+  like any entry, so it is insert-only under the same trigger. The
+  database also insists that a correction is justified, that an entry is
+  reversed at most once (`reverses_entry_id` is unique) and that no entry
+  corrects itself; the rule that an adjusted entry is reversed only after
+  its adjustments is enforced under the account row locks.
 
 ## Tests
 
