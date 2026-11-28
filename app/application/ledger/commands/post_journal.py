@@ -40,7 +40,13 @@ from app.application.ledger.posting import (
     recorded_outcome,
     replay_outcome,
 )
-from app.domain.ledger import JournalEntry, JournalLine, OperationId, RequestFingerprint
+from app.domain.ledger import (
+    JournalEntry,
+    JournalLine,
+    OperationId,
+    PostingKind,
+    RequestFingerprint,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +55,8 @@ class PostJournalCommand:
 
     operation_id: OperationId
     lines: tuple[JournalLine, ...]
+    #: Which of the bank's operations the entry books, when it books one.
+    kind: PostingKind | None = None
 
 
 class PostJournalHandler:
@@ -66,7 +74,7 @@ class PostJournalHandler:
                 return recorded
 
             # A malformed request raises here and records nothing.
-            entry = JournalEntry.post(command.operation_id, command.lines)
+            entry = JournalEntry.post(command.operation_id, command.lines, kind=command.kind)
             locked = uow.accounts.get_locked({line.account for line in entry.lines})
             # The locks are held: read the clock NOW and nowhere earlier.
             # Postings on one account are serialised by its row lock, so
