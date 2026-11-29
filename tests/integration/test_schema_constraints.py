@@ -14,6 +14,7 @@ from alembic.config import Config
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 
+from app.application.ledger.events.ports import Failure
 from app.domain.ledger import Direction, LedgerAccountStatus, PostingKind, RejectionReason
 from app.infrastructure.db.models import Base
 from tests.support.database import count
@@ -506,6 +507,18 @@ class TestTheSchemaHoldsTheWholeVocabulary:
 
         assert count(engine, "journal_entries") == 1
 
+    @pytest.mark.parametrize("failure", [member.value for member in Failure])
+    def test_every_dead_letter_reason_can_be_stored(self, engine, failure):
+        write(
+            engine,
+            "INSERT INTO dead_letter_events (event_id, topic, partition, topic_offset,"
+            " handler_name, value, failure, reason, attempts) VALUES"
+            " (:id, 'account.events.v1', 0, 0, 'ledger.account-lifecycle', '{}', :failure, 'why', 1)",
+            {"id": uuid.uuid4(), "failure": failure},
+        )
+
+        assert count(engine, "dead_letter_events") == 1
+
     @pytest.mark.parametrize("reason", [member.value for member in RejectionReason])
     def test_every_rejection_reason_can_be_stored(self, engine, reason):
         write(
@@ -615,7 +628,8 @@ class TestModelsMatchTheMigration:
                         " ('ledger_accounts', 'journal_entries', 'journal_lines',"
                         " 'posting_operations', 'reservations',"
                         " 'reservation_status_history', 'outbox_events',"
-                        " 'processed_events', 'deferred_account_events')"
+                        " 'processed_events', 'deferred_account_events',"
+                        " 'dead_letter_events')"
                     )
                 ).scalars().all()
                 functions = connection.execute(
@@ -623,7 +637,7 @@ class TestModelsMatchTheMigration:
                         "SELECT count(*) FROM pg_proc WHERE proname IN"
                         " ('ledger_forbid_rewrite', 'ledger_assert_entry_balanced',"
                         " 'reservations_forbid_rewrite', 'outbox_events_guard',"
-                        " 'deferred_account_events_guard')"
+                        " 'deferred_account_events_guard', 'dead_letter_events_guard')"
                     )
                 ).scalar_one()
             assert tables == []

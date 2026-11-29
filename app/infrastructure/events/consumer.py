@@ -3,8 +3,10 @@
 A daemon thread that connects to the broker, hands everything its consumer
 gives to ``EventDelivery`` one message at a time, and reconnects with
 exponential backoff whenever the broker fails. A broker outage therefore
-never crashes the process; it only delays the events. ``connect`` builds
-the consumer, and tests inject one that returns a fake.
+never crashes the process; it only delays the events. What the delivery
+does with a message — handle it, retry it, dead-letter it — is
+``delivery``'s business. ``connect`` builds the consumer, and tests inject
+one that returns a fake.
 """
 
 import logging
@@ -14,8 +16,11 @@ from typing import Any
 
 from kafka import KafkaConsumer
 
+from app.application.ledger.events.ports import DeadLetterRecorder
 from app.infrastructure.events.delivery import (
-    RETRY_PAUSE_SECONDS,
+    BACKOFF_SECONDS,
+    MAX_ATTEMPTS,
+    MAX_BACKOFF_SECONDS,
     Consumer,
     EventDelivery,
     Outcome,
@@ -34,8 +39,8 @@ class EventConsumerThread(threading.Thread):
     failed message is the next one the broker gives, so nothing is handled
     ahead of it — and the same consumer goes on giving it; only a failure
     of the consumer itself closes it and reconnects, with exponential
-    backoff. ``connect`` builds the consumer; tests inject one that returns
-    a fake.
+    backoff. A message the delivery gives up on is dead-lettered by it,
+    into ``dead_letters``, and the loop moves on to the next.
     """
 
     def __init__(
@@ -45,10 +50,13 @@ class EventConsumerThread(threading.Thread):
         group_id: str,
         topic: str,
         handler: Callable[[Any], None],
-        max_attempts: int = 3,
+        handler_name: str,
+        dead_letters: DeadLetterRecorder,
+        max_attempts: int = MAX_ATTEMPTS,
         base_backoff_seconds: float = 1.0,
         max_backoff_seconds: float = 30.0,
-        retry_pause_seconds: float = RETRY_PAUSE_SECONDS,
+        retry_backoff_seconds: float = BACKOFF_SECONDS,
+        retry_max_backoff_seconds: float = MAX_BACKOFF_SECONDS,
         connect: Callable[[], Consumer] | None = None,
     ) -> None:
         super().__init__(name=f"events-consumer-{group_id}", daemon=True)
@@ -61,8 +69,11 @@ class EventConsumerThread(threading.Thread):
         self._stop_event = threading.Event()
         self._delivery = EventDelivery(
             handler,
+            handler_name=handler_name,
+            dead_letters=dead_letters,
             max_attempts=max_attempts,
-            retry_pause_seconds=retry_pause_seconds,
+            backoff_seconds=retry_backoff_seconds,
+            max_backoff_seconds=retry_max_backoff_seconds,
             pause=self._stop_event.wait,
         )
         self._connect = connect or self._kafka_consumer
@@ -90,8 +101,8 @@ class EventConsumerThread(threading.Thread):
                 self._stop_event.wait(backoff)
                 backoff = min(backoff * 2, self._max_backoff)
             finally:
-                # Offsets were committed after every handled message; a
-                # mid-flight message stays uncommitted and is redelivered.
+                # Offsets were committed after every handled or dead-lettered
+                # message; a mid-flight one stays uncommitted and is redelivered.
                 try:
                     consumer.close(autocommit=False)
                 except Exception:  # noqa: BLE001 - closing must never raise

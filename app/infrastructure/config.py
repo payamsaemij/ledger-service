@@ -46,6 +46,16 @@ class Settings(BaseSettings):
     events_enabled: bool = True
     outbox_poll_interval_seconds: float = Field(default=2.0, gt=0)
 
+    # --- Delivering events reliably ---
+    # An event whose handling fails is delivered again, waiting a little
+    # longer each time: the wait starts at EVENT_RETRY_BACKOFF_SECONDS and
+    # doubles with every attempt. After EVENT_DELIVERY_ATTEMPTS deliveries the
+    # ledger gives up and dead-letters the message: it is kept whole, and
+    # replayed once its cause is fixed. An event the ledger can never process
+    # is dead-lettered at once.
+    event_delivery_attempts: int = Field(default=6, ge=1)
+    event_retry_backoff_seconds: float = Field(default=1.0, gt=0)
+
     # --- Reservations (holds): the periodic expiry sweep ---
     # Holds are also ended lazily by every write on their account; the sweep
     # exists for accounts nothing else touches. Gates the lifespan task

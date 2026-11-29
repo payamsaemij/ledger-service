@@ -13,9 +13,14 @@ from collections import defaultdict
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from uuid import UUID
+from itertools import count
+from uuid import UUID, uuid4
 
-from app.application.ledger.events.ports import DeferredAccountEvent
+from app.application.ledger.events.ports import (
+    DeadLetter,
+    DeferredAccountEvent,
+    KeptDeadLetter,
+)
 from app.application.ledger.ports import OperationAlreadyRecordedError
 from app.application.ledger.post_journal import PostJournalHandler
 from app.domain.ledger import (
@@ -439,6 +444,96 @@ class _DeferredEvents:
         holder = self._store.deferred[event_id]
         holder.applied = True
         holder.note = note
+
+
+@dataclass
+class _KeptDeadLetter:
+    """A dead letter as the store keeps it."""
+
+    dead_letter_id: UUID
+    arrived: DeadLetter
+    failed_at: datetime
+    replay_attempts: int = 0
+    last_error: str | None = None
+    replayed_at: datetime | None = None
+
+
+class InMemoryDeadLetterStore:
+    """The dead letters, in transactions of their own.
+
+    Honours the store's contract: a message is kept once — recognised by
+    its ``event_id`` when it carries a usable one, and by where it came
+    from always — and only a replay changes what is kept.
+    """
+
+    def __init__(self) -> None:
+        self.kept: dict[UUID, _KeptDeadLetter] = {}
+        self._moments = count(1_800_000_000)
+
+    def record(self, dead_letter: DeadLetter) -> bool:
+        if self._kept_already(dead_letter) is not None:
+            return False
+        dead_letter_id = uuid4()
+        self.kept[dead_letter_id] = _KeptDeadLetter(
+            dead_letter_id=dead_letter_id,
+            arrived=dead_letter,
+            failed_at=datetime.fromtimestamp(next(self._moments), UTC),
+        )
+        return True
+
+    def pending(self, limit: int) -> tuple[KeptDeadLetter, ...]:
+        waiting = [
+            kept
+            for kept in sorted(self.kept.values(), key=lambda kept: kept.failed_at)
+            if kept.replayed_at is None
+        ]
+        return tuple(self._view(kept) for kept in waiting[:limit])
+
+    def mark_replayed(self, dead_letter_id: UUID) -> None:
+        kept = self._kept(dead_letter_id)
+        kept.replay_attempts += 1
+        kept.last_error = None
+        kept.replayed_at = datetime.fromtimestamp(next(self._moments), UTC)
+
+    def mark_replay_failed(self, dead_letter_id: UUID, error: str) -> None:
+        kept = self._kept(dead_letter_id)
+        kept.replay_attempts += 1
+        kept.last_error = error
+
+    def _kept(self, dead_letter_id: UUID) -> _KeptDeadLetter:
+        kept = self.kept[dead_letter_id]
+        if kept.replayed_at is not None:
+            raise RuntimeError(f"dead letter {dead_letter_id} is already replayed")
+        return kept
+
+    def _kept_already(self, dead_letter: DeadLetter) -> _KeptDeadLetter | None:
+        for kept in self.kept.values():
+            arrived = kept.arrived
+            same_event = dead_letter.event_id is not None and arrived.event_id == dead_letter.event_id
+            same_place = (arrived.topic, arrived.partition, arrived.offset) == (
+                dead_letter.topic,
+                dead_letter.partition,
+                dead_letter.offset,
+            )
+            if same_event or same_place:
+                return kept
+        return None
+
+    @staticmethod
+    def _view(kept: _KeptDeadLetter) -> KeptDeadLetter:
+        arrived = kept.arrived
+        return KeptDeadLetter(
+            dead_letter_id=kept.dead_letter_id,
+            event_id=arrived.event_id,
+            event_type=arrived.event_type,
+            value=arrived.value,
+            failure=arrived.failure,
+            reason=arrived.reason,
+            attempts=arrived.attempts,
+            failed_at=kept.failed_at,
+            replay_attempts=kept.replay_attempts,
+            last_error=kept.last_error,
+        )
 
 
 class _Operations:

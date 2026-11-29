@@ -11,7 +11,10 @@ from types import SimpleNamespace
 
 from kafka.structs import TopicPartition
 
+from app.application.ledger.events.ports import Failure
+from app.application.ledger.exceptions import UnprocessableEventError
 from app.infrastructure.events.consumer import EventConsumerThread
+from tests.support.events import DeadLetters
 
 PARTITION = TopicPartition("account.events.v1", 0)
 LOGGER = "app.infrastructure.events.consumer"
@@ -20,7 +23,7 @@ LOGGER = "app.infrastructure.events.consumer"
 def _message(offset: int) -> SimpleNamespace:
     """A message whose payload says its own offset."""
     return SimpleNamespace(
-        topic="account.events.v1", partition=0, offset=offset, value=b'{"n": %d}' % offset
+        topic="account.events.v1", partition=0, offset=offset, key=None, value=b'{"n": %d}' % offset
     )
 
 
@@ -54,7 +57,14 @@ class FakeConsumer:
         self.closed = True
 
 
-def _thread(handler, consumers: list[FakeConsumer], *, connect=None) -> EventConsumerThread:
+def _thread(
+    handler,
+    consumers: list[FakeConsumer],
+    *,
+    connect=None,
+    dead_letters=None,
+    max_attempts: int = 6,
+) -> EventConsumerThread:
     """A consumer thread whose broker is the given consumers, one per connection."""
     connections = iter(consumers)
     return EventConsumerThread(
@@ -62,8 +72,11 @@ def _thread(handler, consumers: list[FakeConsumer], *, connect=None) -> EventCon
         group_id="ledger-service-account-events-test",
         topic="account.events.v1",
         handler=handler,
+        handler_name="ledger.account-lifecycle-test",
+        dead_letters=dead_letters if dead_letters is not None else DeadLetters(),
+        max_attempts=max_attempts,
         base_backoff_seconds=0,
-        retry_pause_seconds=0,
+        retry_backoff_seconds=0,
         connect=connect or (lambda: next(connections)),
     )
 
@@ -114,6 +127,52 @@ def test_a_failed_message_is_retried_before_the_rest_of_its_batch() -> None:
     assert handled == [1, 1, 2, 3]
     assert consumer.sought == [1]
     assert consumer.commits == 3  # the failed delivery committed nothing
+
+
+def test_a_message_the_delivery_gives_up_on_does_not_stop_the_ones_behind_it() -> None:
+    """Kept, its offset committed — and the partition moves on."""
+    handled, thread, dead_letters = [], None, DeadLetters()
+
+    def handler(message) -> None:
+        handled.append(message["n"])
+        if message["n"] == 3:
+            thread.stop()
+        if message["n"] == 2:
+            raise UnprocessableEventError("it can never be applied")
+
+    consumer = FakeConsumer([[_message(1), _message(2), _message(3)]])
+    thread = _thread(handler, [consumer], dead_letters=dead_letters)
+
+    _run(thread)
+
+    assert handled == [1, 2, 3]
+    assert (consumer.commits, consumer.sought) == (3, [])
+    assert [(kept.offset, kept.failure) for kept in dead_letters.kept] == [
+        (2, Failure.UNPROCESSABLE)
+    ]
+
+
+def test_a_message_that_keeps_failing_is_given_up_on_after_its_attempts_and_the_loop_goes_on() -> None:
+    batch = [_message(1), _message(2), _message(3)]
+    consumer = FakeConsumer([batch, batch, batch, batch])  # the broker gives it again after every seek
+    handled, thread, dead_letters = [], None, DeadLetters()
+
+    def handler(message) -> None:
+        handled.append(message["n"])
+        if message["n"] == 3:
+            thread.stop()
+        if message["n"] == 1:
+            raise RuntimeError("database connection lost")
+
+    thread = _thread(handler, [consumer], dead_letters=dead_letters, max_attempts=3)
+
+    _run(thread)
+
+    assert handled == [1, 1, 1, 2, 3]  # three deliveries of the first message, then the rest
+    assert (consumer.sought, consumer.commits) == ([1, 1], 3)  # its dead letter, then 2 and 3
+    assert [(kept.offset, kept.failure, kept.attempts) for kept in dead_letters.kept] == [
+        (1, Failure.RETRIES_EXHAUSTED, 3)
+    ]
 
 
 def test_nothing_after_a_stop_is_handled_even_if_it_was_already_fetched() -> None:

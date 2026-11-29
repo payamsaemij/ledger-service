@@ -12,6 +12,7 @@ import pytest
 
 from app.application.ledger.events.account_events import AccountLifecycleHandler
 from app.infrastructure.config import Settings
+from app.infrastructure.db.repositories.dead_letter_event import SqlAlchemyDeadLetterStore
 from app.infrastructure.db.repositories.outbox_event import SqlAlchemyEventOutbox
 from app.infrastructure.events import (
     ACCOUNT_EVENTS_CONSUMER_GROUP,
@@ -102,6 +103,16 @@ def test_the_runtime_consumes_account_events_in_the_service_own_group(monkeypatc
     assert consumer.kwargs["group_id"] == ACCOUNT_EVENTS_CONSUMER_GROUP
     assert consumer.kwargs["bootstrap_servers"] == "127.0.0.1:29092"
     assert isinstance(consumer.kwargs["handler"].__self__, AccountLifecycleHandler)
+
+
+def test_the_consumer_keeps_what_it_gives_up_on_and_retries_as_the_settings_say(monkeypatch) -> None:
+    _, built = _run_lifespan(monkeypatch)
+
+    consumer = built["consumer"]
+
+    assert consumer.kwargs["handler_name"] == AccountLifecycleHandler.handler_name
+    assert type(consumer.kwargs["dead_letters"]) is SqlAlchemyDeadLetterStore
+    assert (consumer.kwargs["max_attempts"], consumer.kwargs["retry_backoff_seconds"]) == (6, 1.0)
 
 
 def test_it_publishes_the_outbox_on_the_ledger_topic_through_the_broker(monkeypatch) -> None:
