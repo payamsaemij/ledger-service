@@ -11,6 +11,11 @@ AUTH = {"X-Service-Token": TEST_SERVICE_TOKEN}
 ACCOUNTS = "/api/v1/accounts"
 OPERATIONS = "/api/v1/operations"
 RESERVATIONS = "/api/v1/reservations"
+#: The operator surface: the ledger checked against itself, its event delivery,
+#: and the Prometheus metrics.
+RECONCILIATION = "/api/v1/reconciliation"
+EVENTS = "/api/v1/events"
+METRICS = "/api/v1/metrics"
 
 #: The request every posting test starts from: Alice pays Bob 100 and a fee
 #: of 25, under the id Transfer Service mints for that transfer.

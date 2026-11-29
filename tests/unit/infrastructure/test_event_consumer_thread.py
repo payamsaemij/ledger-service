@@ -64,6 +64,8 @@ def _thread(
     connect=None,
     dead_letters=None,
     max_attempts: int = 6,
+    measure_lag=None,
+    lag_sample_seconds: float = 30.0,
 ) -> EventConsumerThread:
     """A consumer thread whose broker is the given consumers, one per connection."""
     connections = iter(consumers)
@@ -77,6 +79,8 @@ def _thread(
         max_attempts=max_attempts,
         base_backoff_seconds=0,
         retry_backoff_seconds=0,
+        lag_sample_seconds=lag_sample_seconds,
+        measure_lag=measure_lag,
         connect=connect or (lambda: next(connections)),
     )
 
@@ -173,6 +177,107 @@ def test_a_message_that_keeps_failing_is_given_up_on_after_its_attempts_and_the_
     assert [(kept.offset, kept.failure, kept.attempts) for kept in dead_letters.kept] == [
         (1, Failure.RETRIES_EXHAUSTED, 3)
     ]
+
+
+def test_the_lag_is_measured_after_each_poll_and_then_only_after_its_interval() -> None:
+    """How far behind the topic the consumer is: known only to the thread itself."""
+    measurements = iter((5, 2))
+    handled, thread = [], None
+
+    def handler(message) -> None:
+        handled.append(message["n"])
+        if message["n"] == 2:
+            thread.stop()
+
+    consumer = FakeConsumer([[_message(1)], [_message(2)]])
+    thread = _thread(
+        handler,
+        [consumer],
+        measure_lag=lambda consumer: next(measurements),
+        lag_sample_seconds=0,
+    )
+
+    _run(thread)
+
+    assert handled == [1, 2]
+    assert (thread.lag.messages, thread.lag.sampled_at.utcoffset() is not None) == (2, True)
+
+
+def test_the_lag_is_measured_once_when_the_consumer_joins_and_then_after_its_interval() -> None:
+    measurements, handled, thread = [], [], None
+
+    def handler(message) -> None:
+        handled.append(message["n"])
+        if message["n"] == 2:
+            thread.stop()
+
+    consumer = FakeConsumer([[_message(1)], [_message(2)]])
+    thread = _thread(handler, [consumer], measure_lag=lambda consumer: measurements.append(1) or 7)
+
+    _run(thread)  # the default interval is half a minute
+
+    assert (len(measurements), thread.lag.messages) == (1, 7)
+
+
+def test_with_nothing_to_measure_with_the_lag_is_never_known() -> None:
+    handled, thread = [], None
+
+    def handler(message) -> None:
+        handled.append(message["n"])
+        thread.stop()
+
+    thread = _thread(handler, [FakeConsumer([[_message(1)]])])
+
+    _run(thread)
+
+    assert handled == [1]
+    assert thread.lag is None
+
+
+def test_a_measurement_that_fails_costs_no_message_and_keeps_the_one_before() -> None:
+    readings = iter((4, ConnectionError("broker went away")))
+
+    def measure(consumer) -> int:
+        reading = next(readings)
+        if isinstance(reading, Exception):
+            raise reading
+        return reading
+
+    handled, thread = [], None
+
+    def handler(message) -> None:
+        handled.append(message["n"])
+        if message["n"] == 2:
+            thread.stop()
+
+    consumer = FakeConsumer([[_message(1)], [_message(2)]])
+    thread = _thread(handler, [consumer], measure_lag=measure, lag_sample_seconds=0)
+
+    _run(thread)
+
+    assert handled == [1, 2]
+    assert thread.lag.messages == 4
+
+
+def test_no_partition_to_measure_leaves_the_last_measurement_standing() -> None:
+    """A group that is rebalancing holds no partition; its lag is not zero, it is unknown."""
+    readings = iter((9, None))
+    handled, thread = [], None
+
+    def handler(message) -> None:
+        handled.append(message["n"])
+        if message["n"] == 2:
+            thread.stop()
+
+    consumer = FakeConsumer([[_message(1)], [_message(2)]])
+    thread = _thread(
+        handler, [consumer], measure_lag=lambda consumer: next(readings), lag_sample_seconds=0
+    )
+
+    _run(thread)
+
+    assert handled == [1, 2]
+    assert thread.lag.messages == 9
 
 
 def test_nothing_after_a_stop_is_handled_even_if_it_was_already_fetched() -> None:

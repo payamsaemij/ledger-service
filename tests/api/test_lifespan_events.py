@@ -10,15 +10,18 @@ only when events are enabled, and stops it — before its database engine —
 on shutdown.
 """
 
+from datetime import UTC, datetime
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from app.application.ledger.commands.post_journal import PostJournalHandler
+from app.infrastructure.events.consumer import LagSample
 from app.main import create_app
 from tests.api.conftest import SUITE_SETTINGS, TEST_DB_NAME
-from tests.support.api import ACCOUNTS, AUTH, OPERATIONS, TRANSFER
+from tests.support.api import ACCOUNTS, AUTH, METRICS, OPERATIONS, TRANSFER
 from tests.support.database import count, empty_all_tables
 from tests.support.ledger import ALICE, BOB, FEE
 from tests.support.world import fund, provision, unfunded
@@ -159,6 +162,33 @@ def test_the_event_workers_start_with_the_app_and_stop_before_its_engine(monkeyp
     assert timeline == ["events stopped", "engine disposed"]
     started_settings, started_session_factory = started[0]
     assert started_settings is settings
+
+
+def test_the_consumer_lag_reaches_the_metrics(monkeypatch) -> None:
+    """Only the consumer thread can measure its lag; the metrics read what it measured."""
+
+    class MeasuringRuntime(FakeRuntime):
+        @property
+        def lag(self) -> LagSample:
+            return LagSample(messages=150, sampled_at=datetime.now(UTC))
+
+    monkeypatch.setattr(
+        "app.main.start_events_runtime",
+        lambda settings, session_factory: MeasuringRuntime([]),
+    )
+    settings = SUITE_SETTINGS.model_copy(
+        update={
+            "events_enabled": True,
+            "reservation_sweep_enabled": False,
+            "reconciliation_enabled": False,
+        }
+    )
+
+    with TestClient(create_app(settings)) as client:
+        scrape = client.get(METRICS, headers=AUTH).text
+
+    assert "ledger_kafka_consumer_lag 150" in scrape
+    assert "ledger_kafka_consumer_lag_timestamp_seconds " in scrape
 
 
 def test_the_event_workers_stay_off_when_events_are_disabled(monkeypatch) -> None:

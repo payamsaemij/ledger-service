@@ -50,6 +50,13 @@ Amounts are integers in Rials, times are UTC.
 | `GET /api/v1/accounts/{reference}` | the account: control account, normal balance, balance, status (its status at Account Service, or `CLOSING`) |
 | `GET /api/v1/accounts/{reference}/balance` | `balance`, `reserved` and `available_balance` |
 | `GET /api/v1/accounts/{reference}/statement?limit=20&cursor=…` | one page of the statement, newest first |
+| `GET /api/v1/reconciliation` | the ledger checked against itself: every rule, what waits, what is in transit |
+| `POST /api/v1/reconciliation/rebuild` | the balance projections rebuilt from their sources, then the ledger checked again |
+| `GET /api/v1/events/dead-letters` | the messages the consumer gave up on, oldest first |
+| `POST /api/v1/events/dead-letters/replay` | `{replayed, still_waiting}`: every dead letter handed back to its handler |
+| `GET /api/v1/events/abandoned` | the events the publisher set aside |
+| `POST /api/v1/events/abandoned/requeue` | `{requeued}`: the abandoned events back to waiting |
+| `GET /api/v1/metrics` | the operational metrics, in the Prometheus text format |
 | `POST /api/v1/reservations` | a new hold (`201`), or the hold a repeated `operation_id` placed (`200`) |
 | `GET /api/v1/reservations/{reservation_id}` | the reservation and, if it ended, how |
 | `POST /api/v1/reservations/{reservation_id}/capture` | posts a journal entry that takes the held funds |
@@ -404,49 +411,185 @@ once: it stays in the outbox with `last_error` and `abandoned_at` set, is
 left out of the publisher's scan, and goes out on a later cycle once it is
 re-queued.
 
-**Recovery.** Both dead ends have a way back, and both are safe to repeat:
+**Recovery.** Both dead ends have a way back over the API, and both are
+safe to repeat — a replay never applies an event twice, and a republished
+event carries the `event_id` it was minted with:
 
-```python
-from app.application.ledger.events.account_events import AccountLifecycleHandler
-from app.application.ledger.events.outbox_publisher import OutboxPublisher
-from app.application.ledger.events.replay_dead_letters import ReplayDeadLettersHandler
-from app.infrastructure.config import Settings
-from app.infrastructure.db.engine import create_db_engine, create_session_factory
-from app.infrastructure.db.repositories.dead_letter_event import SqlAlchemyDeadLetterStore
-from app.infrastructure.db.repositories.outbox_event import SqlAlchemyEventOutbox
-from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
-from app.infrastructure.events import LEDGER_EVENTS_TOPIC
-from app.infrastructure.events.broker import KafkaEventBroker
-
-settings = Settings()
-session_factory = create_session_factory(create_db_engine(settings))
-handler = AccountLifecycleHandler(lambda: SqlAlchemyUnitOfWork(session_factory))
-
-# Once the cause is fixed — the database is back, or a newer ledger speaks the version.
-ReplayDeadLettersHandler(SqlAlchemyDeadLetterStore(session_factory), handler.handle).replay()
-
-# Once what kept the broker from taking them is fixed.
-OutboxPublisher(
-    outbox=SqlAlchemyEventOutbox(session_factory),
-    broker=KafkaEventBroker(settings.kafka_bootstrap_servers),
-    topic=LEDGER_EVENTS_TOPIC,
-).requeue_abandoned()
-```
+| Endpoint | Does |
+|---|---|
+| `GET /api/v1/events/dead-letters?limit=50` | the dead letters that still wait, oldest first, with why |
+| `POST /api/v1/events/dead-letters/replay` | hands every waiting dead letter back to its handler |
+| `GET /api/v1/events/abandoned` | the events the publisher set aside, with why |
+| `POST /api/v1/events/abandoned/requeue` | puts them all back to waiting for the publisher |
 
 A replay hands each kept message back to the same handler, oldest first.
 Taken, the dead letter is stamped `replayed_at` and stops waiting; failed
 again, it goes on waiting with `last_error`. A message whose effect landed
-the first time is recognised by the inbox and changes nothing twice. To see
-what waits:
+the first time is recognised by the inbox and changes nothing twice. What
+waits is also counted by [reconciliation](#reconciliation) and exported to
+the [metrics](#metrics).
 
-```sql
-SELECT event_id, event_type, failure, reason, replay_attempts, last_error, failed_at
-FROM dead_letter_events WHERE replayed_at IS NULL ORDER BY failed_at;
-SELECT event_id, event_type, last_error, abandoned_at FROM outbox_events WHERE abandoned_at IS NOT NULL;
+## Reconciliation
+
+Every posting proves, inside its own transaction, that its entry balances
+and that the accounts can take it. That is online validation: what keeps
+the ledger right as it goes. Reconciliation is the check after the fact —
+the whole ledger compared with itself, table against table, read-only and
+without a lock.
+
+It runs before the service answers and then every
+`RECONCILIATION_INTERVAL_SECONDS` (60 by default: each run reads the whole
+journal, so a large ledger wants a longer one), and whenever an operator
+asks:
+
+| Endpoint | Returns |
+|---|---|
+| `GET /api/v1/reconciliation` | reconciles now: every rule, what waits, what is in transit |
+| `POST /api/v1/reconciliation/rebuild` | the projections rebuilt from their sources, then the ledger reconciled again |
+
+```json
+{
+  "started_at": "2026-11-29T20:41:07.412Z",
+  "took_ms": 38,
+  "consistent": true,
+  "counts": {"accounts": 7, "journal_entries": 8, "journal_lines": 21, "…": "…"},
+  "checks": [{"check": "balance_projection", "violations": 0, "examples": []}],
+  "backlogs": {"outbox_pending": 0, "dead_letters_waiting": {}, "…": "…"},
+  "in_transit": {"balance": 200, "transfers": 1}
+}
 ```
 
-Neither is exposed over the API yet: endpoints and metrics for dead letters
-and event backlogs belong to the monitoring work.
+`200` whatever it found: `consistent` in the body says whether a rule is
+broken. Reporting changes nothing.
+
+### What it checks
+
+| Rule | Broken when |
+|---|---|
+| `balance_projection` | an account's stored `balance` is not the net of its journal lines |
+| `reserved_projection` | an account's stored `reserved` is not the sum of its ACTIVE holds |
+| `available_floor` | what an account has, as its lines and its holds say, is below its floor |
+| `balanced_entries` | an entry's debits and credits do not add up to the same amount, or it has no lines |
+| `operation_link` | an entry has no operation record, or an operation record points at another operation's entry — an operation posted twice, or not at all |
+| `reservation_trace` | a hold's audit trail does not end where the hold is |
+| `provisioning_announcements` | a bank account the ledger holds was not announced exactly once as `ledger.account.provisioned`, or one was announced that the ledger does not hold |
+| `trial_balance` | the stored balances do not cancel out: what the ledger holds and is owed is not what it owes and has earned |
+
+Every question it asks is one statement, so no answer mixes what was true
+before a change with what was true after it. A finding names at most ten
+of the records that break it.
+
+Beside the rules the report carries what **waits** — none of it means the
+books are wrong, and none of it counts against `consistent`: events still
+to be published and events abandoned in the outbox, dead letters, status
+events waiting for the account they name, and the money **in transit**: the
+balance of `EXTERNAL-SETTLEMENT`, sent out through a payment rail and not
+settled by it.
+
+### The four kinds of reconciliation
+
+- **Online validation** is what every posting enforces in its own
+  transaction.
+- **Internal reconciliation** is this: the ledger's own records against each
+  other. It is the only kind the ledger can do alone, and the one this
+  service implements.
+- **Cross-service reconciliation** compares the ledger with another
+  service's records — every transfer at Transfer Service has exactly one
+  posting here. It needs those records, and it is not built: the ledger
+  publishes nothing about a posting yet for another service to reconcile
+  against.
+- **External reconciliation** compares the money in transit with a payment
+  rail's settlement reports. The rail is not integrated and nothing here
+  pretends it is; the in-transit balance is reported so that, when it is,
+  the day's work is a comparison and not a dig through the journal.
+
+### When a rule is broken
+
+- **A projection** (`balance_projection`, `reserved_projection`): rebuild
+  it. `POST /api/v1/reconciliation/rebuild` rewrites only the accounts
+  whose projections disagree, from the journal and the reservations — their
+  sources — and answers with how the ledger stands afterwards. Where the
+  sources themselves put an account below its floor it refuses (`422`):
+  that is not a projection to repair.
+- **Anything in the journal** (`balanced_entries`, `operation_link`): stop
+  and investigate. The database refuses each of these at commit, so a
+  finding means a guard was bypassed. The journal is never rewritten to
+  make a finding go away; what to do is a person's decision, made on the
+  evidence — and posted as a correction if money has to move.
+- **An audit trail or an announcement** (`reservation_trace`,
+  `provisioning_announcements`): a record was written outside its use case.
+  No money moved wrongly; find how.
+- **`trial_balance`** rarely stands alone: it is the sum of the others, and
+  the other rules say where to look.
+
+## Monitoring
+
+### Metrics
+
+`GET /api/v1/metrics` exports the operational state in the Prometheus text
+format. Like every endpoint it requires the service token, because what it
+exports — how many postings were refused, how much money waits in transit —
+is the bank's business; the scrape has to send the `X-Service-Token`
+header (a custom header in the scrape configuration, or a proxy in front
+that adds it).
+
+| Metric | What it says |
+|---|---|
+| `ledger_reconciliation_violations{check}` | records breaking each rule, as the last reconciliation found them |
+| `ledger_reconciliation_last_run_timestamp_seconds` | when the ledger was last reconciled |
+| `ledger_reconciliation_last_run_duration_seconds` | how long that took |
+| `ledger_reconciliation_failed_runs_total` | reconciliations this process could not finish |
+| `ledger_posting_operations_total{outcome}` | posting operations recorded: `POSTED`, `INSUFFICIENT_FUNDS` or `ACCOUNT_INELIGIBLE` |
+| `ledger_outbox_events_pending` | events the ledger recorded and the broker has not taken |
+| `ledger_outbox_events_pending_for_seconds` | how long the oldest of them has waited |
+| `ledger_outbox_events_abandoned` | events set aside until an operator re-queues them |
+| `ledger_outbox_events_published_after_retry_total` | events that went out after at least one failed attempt |
+| `ledger_dead_letters_waiting{failure}` | messages the consumer gave up on that no replay has taken |
+| `ledger_dead_letters_waiting_for_seconds` | how long the oldest of them has waited |
+| `ledger_dead_letters_replayed_total` | dead letters a replay took |
+| `ledger_deferred_account_events_waiting` | status events waiting for the account they name |
+| `ledger_deferred_account_events_waiting_for_seconds` | how long the oldest of them has waited |
+| `ledger_kafka_consumer_lag` | messages on its topic that the consumer's group has not committed past |
+| `ledger_kafka_consumer_lag_timestamp_seconds` | when that was measured |
+| `ledger_in_transit_balance` | Rials sent out through a payment rail and not settled |
+| `ledger_external_transfers_posted` | external transfers posted; nothing in the ledger settles them |
+| `ledger_accounts`, `ledger_journal_entries` | the size of the ledger |
+| `ledger_db_pool_connections{state}` | database connections: `idle` or `checked_out` |
+
+Nothing is computed for a scrape. The numbers are the last
+reconciliation's (at most one interval old), the consumer's last lag
+measurement, and the pool as it stands — so the endpoint answers while the
+database is down, which is when it matters. A metric that depends on the
+report is absent until a reconciliation has completed in the process, never
+exported as zero.
+
+### What to alert on
+
+- `ledger_reconciliation_violations` above zero for any check: the books
+  are wrong. `balanced_entries` and `operation_link` are the most serious —
+  the database refuses them at commit — and they are for a person, not a
+  rebuild.
+- `time() - ledger_reconciliation_last_run_timestamp_seconds` beyond a few
+  intervals, or a rising `ledger_reconciliation_failed_runs_total`: nobody
+  is minding the ledger.
+- `ledger_dead_letters_waiting` above zero: an account event was not
+  applied. `UNPROCESSABLE` waits for a fix or an upgrade and then a
+  replay; `RETRIES_EXHAUSTED` usually clears with a replay alone.
+- `ledger_outbox_events_pending_for_seconds` growing: the broker is away or
+  the publisher cannot publish. `ledger_outbox_events_abandoned` above zero
+  means an event will not go out until it is re-queued.
+- `ledger_kafka_consumer_lag` growing: the consumer is not keeping up, or
+  is not running.
+- `ledger_deferred_account_events_waiting_for_seconds` growing: a status
+  event is waiting for an account whose opening never arrived.
+
+### Health
+
+Readiness stays what it was — the database is reachable — on purpose. A
+drifted projection or a waiting dead letter does not make an instance "not
+ready": taking every instance out of service over a finding would turn a
+report into an outage. Findings go to the metrics, where an alert can name
+the rule.
 
 ## Tests
 

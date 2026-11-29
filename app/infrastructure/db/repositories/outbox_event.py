@@ -13,7 +13,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.application.ledger.events.ports import PendingOutboxEvent
+from app.application.ledger.events.ports import AbandonedOutboxEvent, PendingOutboxEvent
 from app.infrastructure.db.models.outbox_event import OutboxEventModel
 
 
@@ -92,6 +92,27 @@ class SqlAlchemyEventOutbox:
                 update(OutboxEventModel)
                 .where(OutboxEventModel.event_id == event_id, OutboxEventModel.published_at.is_(None))
                 .values(**values)
+            )
+
+    def abandoned(self) -> tuple[AbandonedOutboxEvent, ...]:
+        with self._session_factory() as session:
+            models = session.scalars(
+                select(OutboxEventModel)
+                .where(OutboxEventModel.abandoned_at.is_not(None))
+                .order_by(OutboxEventModel.position)
+            ).all()
+            return tuple(
+                AbandonedOutboxEvent(
+                    event_id=model.event_id,
+                    event_type=model.event_type,
+                    aggregate_id=model.aggregate_id,
+                    payload=model.payload,
+                    created_at=model.created_at,
+                    publish_attempts=model.publish_attempts,
+                    abandoned_at=model.abandoned_at,
+                    last_error=model.last_error,
+                )
+                for model in models
             )
 
     def requeue_abandoned(self) -> int:

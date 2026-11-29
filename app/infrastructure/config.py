@@ -56,6 +56,16 @@ class Settings(BaseSettings):
     event_delivery_attempts: int = Field(default=6, ge=1)
     event_retry_backoff_seconds: float = Field(default=1.0, gt=0)
 
+    # --- Reconciliation and the operational metrics ---
+    # The ledger's records are compared with each other every
+    # RECONCILIATION_INTERVAL_SECONDS, and the report is kept for the metrics;
+    # the first run is before the service answers. Each run reads the whole
+    # journal, so a large ledger wants a longer interval.
+    # RECONCILIATION_ENABLED=false switches the periodic pass off (the
+    # reconciliation endpoint still runs one on demand).
+    reconciliation_enabled: bool = True
+    reconciliation_interval_seconds: float = Field(default=60.0, gt=0)
+
     # --- Reservations (holds): the periodic expiry sweep ---
     # Holds are also ended lazily by every write on their account; the sweep
     # exists for accounts nothing else touches. Gates the lifespan task

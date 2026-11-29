@@ -1,6 +1,7 @@
 """The application's entry point (``app.main:app``): lifespan and wiring."""
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 
@@ -14,14 +15,21 @@ from app.application.ledger.maintenance.expire_reservations import (
 from app.application.ledger.maintenance.provision_own_accounts import (
     ProvisionOwnAccountsHandler,
 )
+from app.application.ledger.maintenance.reconcile import (
+    ReconcileLedgerHandler,
+    ReconciliationState,
+)
 from app.infrastructure.config import Settings
 from app.infrastructure.db.engine import create_db_engine, create_session_factory
+from app.infrastructure.db.repositories.reconciliation import SqlAlchemyReconciliationQueries
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 from app.infrastructure.events.runtime import EventsRuntime, start_events_runtime
 from app.presentation.api.router import api_router
 from app.presentation.api.v1 import health
 from app.presentation.error_handlers import register_exception_handlers
 from app.presentation.middleware import RequestIDMiddleware
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -68,10 +76,38 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     # start-up or the app: each worker retries with backoff.
     events: EventsRuntime | None = None
     if settings.events_enabled:
-        events = start_events_runtime(settings, application.state.session_factory)
+        application.state.events = events = start_events_runtime(
+            settings, application.state.session_factory
+        )
+
+    # Reconciliation compares the ledger's records with each other and keeps
+    # its last report for the metrics. It runs once before the service
+    # answers, so the first scrape already has something to read, and then
+    # every interval. A run that fails is logged and counted, and tried
+    # again: it never keeps the service from starting.
+    reconciliation = ReconciliationState(
+        ReconcileLedgerHandler(SqlAlchemyReconciliationQueries(application.state.session_factory))
+    )
+    application.state.reconciliation = reconciliation
+    reconciling: asyncio.Task[None] | None = None
+    if settings.reconciliation_enabled:
+        try:
+            await asyncio.to_thread(reconciliation.run)
+        except Exception:  # noqa: BLE001 - the service starts whatever the first run found
+            logger.exception("the first reconciliation could not run; it is tried every interval")
+        reconciling = asyncio.create_task(
+            reconciliation.run_forever(settings.reconciliation_interval_seconds),
+            name="ledger-reconciliation",
+        )
 
     yield
 
+    if reconciling is not None:
+        # Before the engine goes: a reconciliation reads the database.
+        reconciling.cancel()
+        with suppress(asyncio.CancelledError):
+            await reconciling
+        print("[shutdown] reconciliation stopped")
     if sweep is not None:
         sweep.cancel()
         with suppress(asyncio.CancelledError):
@@ -110,6 +146,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "Holds on an account's available balance: place, capture,"
                     " release. Internal service API: requires the"
                     " X-Service-Token header."
+                ),
+            },
+            {
+                "name": "reconciliation",
+                "description": (
+                    "What the ledger's records say about each other, and rebuilding the"
+                    " balance projections from their sources. Internal service API:"
+                    " requires the X-Service-Token header."
+                ),
+            },
+            {
+                "name": "events",
+                "description": (
+                    "Event delivery: the dead letters waiting for a replay and the"
+                    " abandoned events waiting to be re-queued. Internal service API:"
+                    " requires the X-Service-Token header."
+                ),
+            },
+            {
+                "name": "metrics",
+                "description": (
+                    "The operational metrics in the Prometheus text format. Requires"
+                    " the X-Service-Token header."
                 ),
             },
             {

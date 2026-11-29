@@ -7,6 +7,7 @@ integration test.
 """
 
 import asyncio
+from datetime import UTC, datetime
 
 import pytest
 
@@ -20,8 +21,10 @@ from app.infrastructure.events import (
     LEDGER_EVENTS_TOPIC,
     runtime,
 )
+from app.infrastructure.events.consumer import LagSample, behind_the_end
 
 PUBLISHER = "ledger-outbox-publisher"
+STARTED = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 
 
 def _settings() -> Settings:
@@ -57,6 +60,12 @@ class Recorder:
 
     def close(self) -> None:
         self.timeline.append("broker closed")
+
+
+class MeasuringConsumer(Recorder):
+    @property
+    def lag(self) -> LagSample:
+        return LagSample(messages=150, sampled_at=STARTED)
 
 
 class StillRunningConsumer(Recorder):
@@ -138,6 +147,23 @@ def test_it_publishes_the_outbox_on_the_ledger_topic_through_the_broker(monkeypa
     assert published["topic"] == LEDGER_EVENTS_TOPIC
     assert published["broker"] is built["broker"]
     assert type(published["outbox"]) is SqlAlchemyEventOutbox
+
+
+def test_the_runtime_answers_the_consumer_lag_for_the_metrics(monkeypatch) -> None:
+    timeline, built = _installed(monkeypatch, consumer_type=MeasuringConsumer)
+
+    async def scenario() -> None:
+        events = runtime.start_events_runtime(_settings(), session_factory=object())
+        lag = events.lag
+        await events.stop()
+        return lag
+
+    lag = asyncio.run(scenario())
+
+    assert lag.messages == 150
+    assert lag == built["consumer"].lag  # the consumer's own measurement, as it made it
+    # The real thread is given the one way there is to measure it.
+    assert built["consumer"].kwargs["measure_lag"] is behind_the_end
 
 
 def test_stopping_ends_the_publisher_first_then_the_consumer_then_the_broker(monkeypatch) -> None:

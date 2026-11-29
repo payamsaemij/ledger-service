@@ -25,6 +25,7 @@ from app.infrastructure.db.repositories.posting_operation import (
 from app.infrastructure.db.repositories.processed_event import (
     SqlAlchemyProcessedEvents,
 )
+from app.infrastructure.db.repositories.reconciliation import SqlAlchemyReconciliationQueries
 from app.infrastructure.db.repositories.reservation import (
     SqlAlchemyReservationRepository,
 )
@@ -38,5 +39,6 @@ __all__ = [
     "SqlAlchemyLedgerAccountRepository",
     "SqlAlchemyPostingOperationRepository",
     "SqlAlchemyProcessedEvents",
+    "SqlAlchemyReconciliationQueries",
     "SqlAlchemyReservationRepository",
 ]

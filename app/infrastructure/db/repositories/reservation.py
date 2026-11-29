@@ -3,7 +3,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import BigInteger, func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.domain.ledger.reservations.reservation import (
@@ -20,6 +20,7 @@ from app.infrastructure.db.mappers.reservation import (
     reservation_to_model,
 )
 from app.infrastructure.db.models.reservation import ReservationModel
+from app.infrastructure.db.repositories.sql import _held_per_account
 
 
 class SqlAlchemyReservationRepository:
@@ -87,16 +88,7 @@ class SqlAlchemyReservationRepository:
         return tuple(AccountReference(reference) for reference in references)
 
     def held_amounts(self) -> dict[AccountReference, int]:
-        # The SQL mirror of the reserved projection: what the account's
-        # ACTIVE reservations hold in total.
-        totals = self._session.execute(
-            select(
-                ReservationModel.account_reference,
-                func.coalesce(func.sum(ReservationModel.amount).cast(BigInteger), 0),
-            )
-            .where(ReservationModel.status == ReservationStatus.ACTIVE.value)
-            .group_by(ReservationModel.account_reference)
-        )
+        totals = self._session.execute(_held_per_account())
         return {AccountReference(reference): int(total) for reference, total in totals}
 
     def record(self, change: ReservationChange) -> None:

@@ -6,11 +6,14 @@ platform's real topics or consumer groups: each test gets a topic of its
 own and groups of its own (``tests.support.kafka``).
 """
 
+import json
 import logging
 import threading
+import time
 from uuid import UUID, uuid4
 
 import pytest
+from kafka import KafkaProducer
 from sqlalchemy import text
 
 from app.application.ledger.events.account_events import AccountLifecycleHandler
@@ -20,7 +23,7 @@ from app.infrastructure.db.repositories.dead_letter_event import SqlAlchemyDeadL
 from app.infrastructure.db.repositories.outbox_event import SqlAlchemyEventOutbox
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 from app.infrastructure.events.broker import KafkaEventBroker
-from app.infrastructure.events.consumer import EventConsumerThread
+from app.infrastructure.events.consumer import EventConsumerThread, behind_the_end
 from tests.support.database import count
 from tests.support.events import (
     ALICES_NUMBER,
@@ -33,6 +36,8 @@ from tests.support.schema import read_row
 from tests.support.versions import opening_v2
 
 _WAIT_SECONDS = 30.0
+#: More than one poll's worth, so the lag is seen going down before it is gone.
+_BACKLOG = 150
 
 
 @pytest.fixture(scope="module")
@@ -157,6 +162,54 @@ class TestConsumingAccountEvents:
             ) == (UUID(newer["event_id"]), "UNPROCESSABLE", 0)
             assert _account_status(engine, CAROLS_NUMBER) == "PENDING_ACTIVATION"
             assert count(engine, "ledger_accounts") == 1  # nothing of the newer opening was applied
+
+
+    def test_the_consumer_measures_how_far_behind_its_topic_it_is(
+        self, kafka, session_factory
+    ) -> None:
+        """The broker's own numbers: what the group has not committed past."""
+        with own_topic(kafka) as topic:
+            producer = KafkaProducer(bootstrap_servers=kafka, acks="all")
+            for number in range(_BACKLOG):
+                producer.send(
+                    topic, key=str(number).encode(), value=json.dumps({"n": number}).encode()
+                ).get(timeout=10)
+            producer.close()
+            handled, done, measured = [], threading.Event(), []
+
+            def handler(envelope: dict) -> None:
+                handled.append(envelope["n"])
+                if len(handled) == _BACKLOG:
+                    done.set()
+
+            def measure(consumer) -> int | None:
+                behind = behind_the_end(consumer)
+                if behind is not None:
+                    measured.append(behind)
+                return behind
+
+            consumer = EventConsumerThread(
+                bootstrap_servers=kafka,
+                group_id=own_group("ledger-it-lag"),
+                topic=topic,
+                handler=handler,
+                handler_name=AccountLifecycleHandler.handler_name,
+                dead_letters=SqlAlchemyDeadLetterStore(session_factory),
+                lag_sample_seconds=0,  # after every poll
+                measure_lag=measure,
+            )
+            consumer.start()
+            try:
+                assert done.wait(_WAIT_SECONDS), "the backlog was not consumed"
+                assert measured[0] == _BACKLOG  # seen before the first of it was handled
+                assert measured == sorted(measured, reverse=True)  # and it only ever went down
+                deadline = time.monotonic() + _WAIT_SECONDS
+                while consumer.lag is None or consumer.lag.messages:
+                    assert time.monotonic() < deadline, f"lag never reached zero: {measured[-3:]}"
+                    time.sleep(0.05)
+            finally:
+                consumer.stop()
+                consumer.join(timeout=10)
 
 
 class TestPublishingTheLedgerEvents:
