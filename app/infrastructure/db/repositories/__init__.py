@@ -10,6 +10,7 @@ tables.
 """
 
 from app.infrastructure.db.repositories.account import SqlAlchemyLedgerAccountRepository
+from app.infrastructure.db.repositories.dead_letter_event import SqlAlchemyDeadLetterStore
 from app.infrastructure.db.repositories.deferred_account_event import (
     SqlAlchemyDeferredAccountEvents,
 )
@@ -29,6 +30,7 @@ from app.infrastructure.db.repositories.reservation import (
 )
 
 __all__ = [
+    "SqlAlchemyDeadLetterStore",
     "SqlAlchemyDeferredAccountEvents",
     "SqlAlchemyEventOutbox",
     "SqlAlchemyEventRecorder",

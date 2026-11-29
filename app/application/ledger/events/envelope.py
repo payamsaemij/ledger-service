@@ -5,10 +5,11 @@ payload}`` as JSON over UTF-8, keyed on the topic by the aggregate id.
 Delivery is at-least-once, so ``event_id`` is what a consumer dedupes on:
 producers mint it when they record the event, never when they publish it.
 
-Parsing is strict on purpose. A message that is not a well-formed envelope
-is refused before anything looks at what it says: an event the ledger
-cannot identify (no ``event_id`` to dedupe on) or place in time (no
-``occurred_at`` to order by) must not have an effect.
+``schema_version`` is the version of the event's contract — the envelope and
+the payload of its type. Parsing is strict on everything a consumer must be
+able to rely on, and says what version an event is without judging it:
+which versions the ledger speaks is the handler's business (see
+``account_events`` and ``ledger_events``).
 """
 
 from collections.abc import Mapping
@@ -19,6 +20,7 @@ from uuid import UUID
 
 from app.application.ledger.exceptions import MalformedEventError
 
+#: The version of everything the ledger publishes today.
 SCHEMA_VERSION = 1
 
 #: What every envelope carries, whatever its type.
@@ -32,6 +34,9 @@ FIELDS = (
     "payload",
 )
 
+#: How much of an event type the ledger keeps; the rest is in the message.
+EVENT_TYPE_MAX_LENGTH = 64
+
 
 @dataclass(frozen=True, slots=True)
 class Event:
@@ -44,6 +49,8 @@ class Event:
     occurred_at: datetime
     producer: str
     payload: Mapping[str, object]
+    #: The version of the event's contract, as its producer numbered it.
+    schema_version: int
 
 
 def parse_event(message: object) -> Event:
@@ -53,11 +60,6 @@ def parse_event(message: object) -> Event:
     missing = [field for field in FIELDS if field not in message]
     if missing:
         raise MalformedEventError(f"missing field(s): {', '.join(missing)}")
-    if message["schema_version"] != SCHEMA_VERSION:
-        raise MalformedEventError(
-            f"unsupported schema_version {message['schema_version']!r}"
-            f" (expected {SCHEMA_VERSION})"
-        )
     if not isinstance(message["payload"], Mapping):
         raise MalformedEventError("payload is not a JSON object")
     return Event(
@@ -67,6 +69,44 @@ def parse_event(message: object) -> Event:
         occurred_at=_moment(message["occurred_at"]),
         producer=_text(message, "producer"),
         payload=message["payload"],
+        schema_version=_version(message["schema_version"]),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class EventIdentity:
+    """What a message says it is — believed only as far as its shape goes.
+
+    This is what is kept of a message the ledger could not process. Its
+    ``event_id`` (when it is a uuid) recognises the message if it is ever
+    delivered again, and its type and version say what it claimed to be.
+    """
+
+    event_id: UUID | None
+    event_type: str | None
+    schema_version: int | None
+
+
+def identify(message: object) -> EventIdentity:
+    """The identity of a message that may not be an event at all.
+
+    Never raises: a message that is not a JSON object, or names things it
+    cannot, is simply a message with nothing to go by.
+    """
+    if not isinstance(message, Mapping):
+        return EventIdentity(None, None, None)
+    try:
+        event_id: UUID | None = UUID(str(message["event_id"]))
+    except (KeyError, TypeError, ValueError):
+        event_id = None
+    claimed = message.get("event_type")
+    # No more of a type than the ledger keeps: the message itself has the rest.
+    event_type = claimed[:EVENT_TYPE_MAX_LENGTH] if isinstance(claimed, str) else None
+    version = message.get("schema_version")
+    return EventIdentity(
+        event_id,
+        event_type,
+        version if isinstance(version, int) and not isinstance(version, bool) else None,
     )
 
 
@@ -96,6 +136,7 @@ def build_envelope(
     occurred_at: datetime,
     payload: Mapping[str, object],
     producer: str,
+    schema_version: int = SCHEMA_VERSION,
 ) -> dict[str, Any]:
     """Wrap what the ledger announces in the same envelope."""
     return {
@@ -104,7 +145,7 @@ def build_envelope(
         "aggregate_id": str(aggregate_id),
         "occurred_at": _iso_utc(occurred_at),
         "producer": producer,
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": schema_version,
         "payload": dict(payload),
     }
 
@@ -120,6 +161,13 @@ def _text(message: Mapping[str, object], key: str) -> str:
     value = message[key]
     if not isinstance(value, str) or not value.strip():
         raise MalformedEventError(f"field {key!r} is not a non-empty string")
+    return value
+
+
+def _version(value: object) -> int:
+    """A version is a positive whole number; anything else is not an event."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise MalformedEventError(f"schema_version is not a positive whole number: {value!r}")
     return value
 
 

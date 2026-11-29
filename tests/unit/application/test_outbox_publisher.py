@@ -2,20 +2,23 @@
 
 The PostgreSQL-backed behaviour of the outbox table is covered by the
 integration suite; these tests pin the pass's own logic: what goes out as
-an envelope, what happens to an event the broker did not take, and that
+an envelope, what happens when the broker does not take an event, and that
 the loop keeps running.
 """
 
 import asyncio
+import logging
 from uuid import UUID, uuid4
 
 import pytest
 
 from app.application.ledger.events.outbox_publisher import OutboxPublisher
 from app.application.ledger.events.ports import PendingOutboxEvent
+from app.application.ledger.exceptions import EventUnpublishableError
 from tests.support.events import at
 
 TOPIC = "ledger.events.v1"
+PROVISIONED = "ledger.account.provisioned"
 ENVELOPE_FIELDS = {
     "event_id",
     "event_type",
@@ -28,40 +31,65 @@ ENVELOPE_FIELDS = {
 
 
 class FakeOutbox:
+    """The outbox as the publisher sees it: rows wait, get published, fail or are abandoned."""
+
     def __init__(self, *rows: PendingOutboxEvent) -> None:
         self.rows = {row.event_id: row for row in rows}
         self.published: list[UUID] = []
-        self.failures: list[UUID] = []
+        self.failures: list[tuple[UUID, str]] = []  # (event, why) of every failed attempt
+        self.abandoned: dict[UUID, str] = {}  # event -> why it was set aside
+        self.requeued: list[UUID] = []
 
     def fetch_unpublished(self, limit: int) -> list[PendingOutboxEvent]:
-        return [row for row in self.rows.values() if row.event_id not in self.published][:limit]
+        waiting = [
+            row
+            for row in self.rows.values()
+            if row.event_id not in self.published and row.event_id not in self.abandoned
+        ]
+        return waiting[:limit]
 
     def mark_published(self, event_id: UUID) -> None:
         self.published.append(event_id)
 
-    def record_failure(self, event_id: UUID) -> None:
-        self.failures.append(event_id)
+    def record_failure(self, event_id: UUID, error: str) -> None:
+        self.failures.append((event_id, error))
+
+    def abandon(self, event_id: UUID, error: str) -> None:
+        self.abandoned[event_id] = error
+
+    def requeue_abandoned(self) -> int:
+        requeued = list(self.abandoned)
+        self.requeued.extend(requeued)
+        self.abandoned.clear()
+        return len(requeued)
 
 
 class FakeBroker:
-    """Takes everything, except the event types it refuses."""
+    """Takes everything — except while it is away, and what it will never take."""
 
     def __init__(self) -> None:
         self.sent: list[tuple[str, str, dict]] = []
-        self.refuses: set[str] = set()
+        self.away_for: set[int] = set()  # by payload number: it cannot take it now
+        self.refuses: set[int] = set()  # by payload number: it will never take it
+        self.loses_the_ack_of: set[int] = set()  # it takes it, then the answer is lost
 
     def publish(self, topic: str, key: str, envelope: dict) -> None:
-        if envelope["event_type"] in self.refuses:
+        number = envelope["payload"]["n"]
+        if number in self.away_for:
             raise ConnectionError("broker down")
+        if number in self.refuses:
+            raise EventUnpublishableError("the broker refused the record")
         self.sent.append((topic, key, envelope))
+        if number in self.loses_the_ack_of:
+            raise ConnectionError("broker went away")
 
 
-def _row(event_type: str, payload: dict | None = None) -> PendingOutboxEvent:
+def _row(number: int) -> PendingOutboxEvent:
     return PendingOutboxEvent(
         event_id=uuid4(),
-        event_type=event_type,
+        event_type=PROVISIONED,
         aggregate_id=uuid4(),
-        payload=payload or {"account_number": "901019700101123456"},
+        payload={"n": number},
         created_at=at(1),
         publish_attempts=0,
     )
@@ -73,8 +101,12 @@ def _publisher(*rows: PendingOutboxEvent, batch_limit: int = 100):
     return publisher, outbox, broker
 
 
-def test_the_unpublished_events_go_out_as_envelopes_keyed_by_their_aggregate() -> None:
-    rows = [_row("ledger.account.provisioned"), _row("ledger.account.provisioning_failed")]
+def _sent_numbers(broker: FakeBroker) -> list[int]:
+    return [envelope["payload"]["n"] for _, _, envelope in broker.sent]
+
+
+def test_the_waiting_events_go_out_as_envelopes_keyed_by_their_aggregate() -> None:
+    rows = [_row(1), _row(2)]
     publisher, outbox, broker = _publisher(*rows)
 
     published = publisher.publish_pending()
@@ -93,51 +125,103 @@ def test_the_unpublished_events_go_out_as_envelopes_keyed_by_their_aggregate() -
     assert outbox.published == [row.event_id for row in rows]  # only once the broker took them
 
 
-def test_an_event_the_broker_did_not_take_stays_and_is_counted() -> None:
-    kept, lost, later = _row("a"), _row("b"), _row("c")
-    publisher, outbox, broker = _publisher(kept, lost, later)
-    broker.refuses = {"b"}
+def test_an_event_the_broker_did_not_take_ends_the_cycle_and_waits_with_what_is_behind_it() -> None:
+    """Nothing published later may overtake it: the events of one account land in order."""
+    rows = [_row(number) for number in (1, 2, 3)]
+    publisher, outbox, broker = _publisher(*rows)
+    broker.away_for = {2}
 
     published = publisher.publish_pending()
 
-    assert published == 2  # one failure never stops the batch
-    assert [envelope["event_type"] for _, _, envelope in broker.sent] == ["a", "c"]
-    assert (outbox.published, outbox.failures) == (
-        [kept.event_id, later.event_id],
-        [lost.event_id],
-    )
+    assert published == 1
+    assert _sent_numbers(broker) == [1]
+    assert outbox.failures == [(rows[1].event_id, "ConnectionError: broker down")]
+    assert (outbox.abandoned, outbox.published) == ({}, [rows[0].event_id])
+
+    broker.away_for = set()  # the broker is back
+
+    assert publisher.publish_pending() == 2
+    assert _sent_numbers(broker) == [1, 2, 3]
+
+
+def test_a_broker_that_is_away_costs_one_attempt_a_cycle_not_one_per_row() -> None:
+    """Otherwise a hundred waiting rows would each wait out the broker's timeout."""
+    rows = [_row(number) for number in (1, 2, 3)]
+    publisher, outbox, broker = _publisher(*rows)
+    broker.away_for = {1, 2, 3}
+
+    publisher.publish_pending()
+    publisher.publish_pending()
+
+    assert broker.sent == []
+    assert outbox.failures == [(rows[0].event_id, "ConnectionError: broker down")] * 2  # once per cycle
+    assert outbox.abandoned == {}  # a broker that is away says nothing against the event
+
+
+def test_an_event_the_broker_will_never_take_is_abandoned_and_the_rest_go_on(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    rows = [_row(number) for number in (1, 2, 3)]
+    publisher, outbox, broker = _publisher(*rows)
+    broker.refuses = {2}
+
+    with caplog.at_level(logging.ERROR, logger="app.application.ledger.events.outbox_publisher"):
+        published = publisher.publish_pending()
+
+    assert published == 2
+    assert _sent_numbers(broker) == [1, 3]
+    assert outbox.abandoned == {rows[1].event_id: "EventUnpublishableError: the broker refused the record"}
+    assert (outbox.failures, outbox.published) == ([], [rows[0].event_id, rows[2].event_id])
+    assert "cannot be published and is abandoned (the broker refused the record)" in caplog.text
+
+
+def test_an_abandoned_event_stays_aside_until_it_is_requeued() -> None:
+    row = _row(1)
+    publisher, outbox, broker = _publisher(row)
+    broker.refuses = {1}
+    publisher.publish_pending()
+
+    assert publisher.publish_pending() == 0  # not fetched again: it would fail the same way
+    assert broker.sent == []
+
+    broker.refuses = set()  # whatever kept the broker from taking it is fixed
+    assert publisher.requeue_abandoned() == 1
+    assert publisher.publish_pending() == 1
+    assert _sent_numbers(broker) == [1]
+    assert (outbox.abandoned, outbox.requeued, outbox.published) == ({}, [row.event_id], [row.event_id])
 
 
 def test_an_event_published_twice_is_still_one_event_to_its_consumers() -> None:
     """At-least-once: the broker may take an event and the acknowledgement get lost."""
-    row = _row("ledger.account.provisioned")
+    row = _row(1)
     publisher, outbox, broker = _publisher(row)
-    broker.refuses = {"ledger.account.provisioned"}
-    publisher.publish_pending()
-    broker.refuses = set()
+    broker.loses_the_ack_of = {1}
 
     publisher.publish_pending()
+    broker.loses_the_ack_of = set()
+    publisher.publish_pending()  # the row is still waiting: the broker never acknowledged it
 
-    assert [envelope["event_id"] for _, _, envelope in broker.sent] == [str(row.event_id)]
-    assert (outbox.published, outbox.failures) == ([row.event_id], [row.event_id])
+    assert [envelope["event_id"] for _, _, envelope in broker.sent] == [str(row.event_id)] * 2
+    assert (outbox.failures, outbox.published) == (
+        [(row.event_id, "ConnectionError: broker went away")],
+        [row.event_id],
+    )
 
 
 def test_no_more_than_a_batch_is_published_per_cycle() -> None:
-    rows = [_row(f"event-{number}") for number in range(5)]
+    rows = [_row(number) for number in range(5)]
     publisher, outbox, broker = _publisher(*rows, batch_limit=2)
 
     assert [publisher.publish_pending() for _ in range(4)] == [2, 2, 1, 0]
 
-    assert [envelope["event_type"] for _, _, envelope in broker.sent] == [
-        row.event_type for row in rows
-    ]
+    assert _sent_numbers(broker) == [row.payload["n"] for row in rows]
 
 
 def test_an_empty_outbox_is_a_quiet_cycle() -> None:
     publisher, outbox, broker = _publisher()
 
     assert publisher.publish_pending() == 0
-    assert (broker.sent, outbox.published, outbox.failures) == ([], [], [])
+    assert (broker.sent, outbox.published, outbox.failures, outbox.abandoned) == ([], [], [], {})
 
 
 def test_the_loop_publishes_one_batch_every_interval_and_survives_a_failure(
@@ -146,18 +230,10 @@ def test_the_loop_publishes_one_batch_every_interval_and_survives_a_failure(
     sleeps = []
 
     class EndlessOutbox(FakeOutbox):
-        """A new unpublished row on every fetch."""
+        """A new waiting row on every fetch."""
 
         def fetch_unpublished(self, limit: int) -> list[PendingOutboxEvent]:
-            return [_row("ledger.account.provisioned")]
-
-    class FlakyBroker(FakeBroker):
-        """Takes the second event, then the connection drops before it is acknowledged."""
-
-        def publish(self, topic: str, key: str, envelope: dict) -> None:
-            super().publish(topic, key, envelope)
-            if len(self.sent) == 2:
-                raise ConnectionError("broker went away")
+            return [_row(len(self.published) + len(self.failures) + 1)]
 
     async def sleep(seconds: float) -> None:
         sleeps.append(seconds)
@@ -165,7 +241,9 @@ def test_the_loop_publishes_one_batch_every_interval_and_survives_a_failure(
             raise asyncio.CancelledError()  # the application shuts down
 
     monkeypatch.setattr(asyncio, "sleep", sleep)
-    outbox, broker = EndlessOutbox(), FlakyBroker()
+    broker = FakeBroker()
+    broker.loses_the_ack_of = {2}  # the second event is taken, but never acknowledged
+    outbox = EndlessOutbox()
     publisher = OutboxPublisher(outbox=outbox, broker=broker, topic=TOPIC)
 
     with pytest.raises(asyncio.CancelledError):

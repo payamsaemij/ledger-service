@@ -4,6 +4,12 @@ Started only when ``EVENTS_ENABLED`` is true (tests and CI run with it
 off). A broker that is down at start-up changes nothing here: the producer
 connects lazily on the first publish and the consumer thread retries with
 backoff.
+
+The consumer keeps what it gives up on in ``dead_letter_events``, in the
+ledger's own database, and retries a failing event as many times and as
+patiently as ``EVENT_DELIVERY_ATTEMPTS`` and ``EVENT_RETRY_BACKOFF_SECONDS``
+say. The dead letters wait there for a replay
+(``ReplayDeadLettersHandler``); nothing is exposed over the API yet.
 """
 
 import asyncio
@@ -15,6 +21,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.application.ledger.events.account_events import AccountLifecycleHandler
 from app.application.ledger.events.outbox_publisher import OutboxPublisher
 from app.infrastructure.config import Settings
+from app.infrastructure.db.repositories.dead_letter_event import SqlAlchemyDeadLetterStore
 from app.infrastructure.db.repositories.outbox_event import SqlAlchemyEventOutbox
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 from app.infrastructure.events import (
@@ -87,6 +94,10 @@ def start_events_runtime(settings: Settings, session_factory: sessionmaker[Sessi
         handler=AccountLifecycleHandler(
             lambda: SqlAlchemyUnitOfWork(session_factory)
         ).handle,
+        handler_name=AccountLifecycleHandler.handler_name,
+        dead_letters=SqlAlchemyDeadLetterStore(session_factory),
+        max_attempts=settings.event_delivery_attempts,
+        retry_backoff_seconds=settings.event_retry_backoff_seconds,
     )
     consumer.start()
     logger.info(

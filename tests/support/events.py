@@ -8,6 +8,10 @@ import json
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
+from app.application.ledger.events.account_events import HANDLER_NAME
+from app.application.ledger.events.envelope import EventIdentity, identify
+from app.application.ledger.events.ports import DeadLetter, Failure
+
 #: The topic Account Service announces its accounts on.
 ACCOUNT_EVENTS_TOPIC = "account.events.v1"
 ACCOUNT_SERVICE = "account-service"
@@ -35,6 +39,7 @@ def envelope(
     aggregate_id: UUID,
     occurred_at: datetime,
     event_id: UUID | None = None,
+    version: int = 1,
 ) -> dict:
     """One event in the envelope every service on the platform sends."""
     return {
@@ -43,7 +48,7 @@ def envelope(
         "aggregate_id": str(aggregate_id),
         "occurred_at": occurred_at.isoformat().replace("+00:00", "Z"),
         "producer": ACCOUNT_SERVICE,
-        "schema_version": 1,
+        "schema_version": version,
         "payload": payload,
     }
 
@@ -54,6 +59,7 @@ def account_opened(
     *,
     occurred_at: datetime,
     event_id: UUID | None = None,
+    version: int = 1,
 ) -> dict:
     """Account Service opened a bank account (always PENDING_ACTIVATION there)."""
     return envelope(
@@ -66,6 +72,7 @@ def account_opened(
         aggregate_id=bank_account_id,
         occurred_at=occurred_at,
         event_id=event_id,
+        version=version,
     )
 
 
@@ -76,6 +83,7 @@ def account_status_changed(
     previous_status: str | None,
     occurred_at: datetime,
     event_id: UUID | None = None,
+    version: int = 1,
 ) -> dict:
     return envelope(
         ACCOUNT_STATUS_CHANGED,
@@ -87,9 +95,57 @@ def account_status_changed(
         aggregate_id=bank_account_id,
         occurred_at=occurred_at,
         event_id=event_id,
+        version=version,
     )
 
 
 def on_the_wire(message: object) -> bytes:
     """A message as it comes off the topic."""
     return json.dumps(message).encode("utf-8")
+
+
+def deliver(handler, message: dict) -> None:
+    """Hand a message to a handler the way the consumer does: decoded from the topic."""
+    handler.handle(json.loads(on_the_wire(message)))
+
+
+class DeadLetters:
+    """Where the delivery keeps what it gives up on: it remembers each one it is handed."""
+
+    def __init__(self, *, keeps: bool = True) -> None:
+        self.kept: list[DeadLetter] = []
+        self.keeps = keeps  # False: every message is "kept already"
+
+    def record(self, dead_letter: DeadLetter) -> bool:
+        self.kept.append(dead_letter)
+        return self.keeps
+
+
+def given_up_on(
+    message: object,
+    *,
+    failure: Failure,
+    reason: str,
+    attempts: int = 1,
+    offset: int = 0,
+) -> DeadLetter:
+    """The record the delivery keeps of a message it gave up on."""
+    value = message if isinstance(message, str) else json.dumps(message)
+    try:
+        identity = identify(json.loads(value))
+    except ValueError:
+        identity = EventIdentity(None, None, None)  # not even JSON: nothing to go by
+    return DeadLetter(
+        event_id=identity.event_id,
+        topic=ACCOUNT_EVENTS_TOPIC,
+        partition=0,
+        offset=offset,
+        key=None,
+        value=value,
+        handler_name=HANDLER_NAME,
+        event_type=identity.event_type,
+        schema_version=identity.schema_version,
+        failure=failure,
+        reason=reason,
+        attempts=attempts,
+    )

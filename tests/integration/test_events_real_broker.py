@@ -8,7 +8,7 @@ own and groups of its own (``tests.support.kafka``).
 
 import logging
 import threading
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import text
@@ -16,6 +16,7 @@ from sqlalchemy import text
 from app.application.ledger.events.account_events import AccountLifecycleHandler
 from app.application.ledger.events.envelope import parse_event
 from app.application.ledger.events.outbox_publisher import OutboxPublisher
+from app.infrastructure.db.repositories.dead_letter_event import SqlAlchemyDeadLetterStore
 from app.infrastructure.db.repositories.outbox_event import SqlAlchemyEventOutbox
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 from app.infrastructure.events.broker import KafkaEventBroker
@@ -23,10 +24,13 @@ from app.infrastructure.events.consumer import EventConsumerThread
 from tests.support.database import count
 from tests.support.events import (
     ALICES_NUMBER,
+    CAROLS_NUMBER,
     account_opened,
     at,
 )
 from tests.support.kafka import bootstrap_servers, broker_is_reachable, own_group, own_topic
+from tests.support.schema import read_row
+from tests.support.versions import opening_v2
 
 _WAIT_SECONDS = 30.0
 
@@ -43,13 +47,17 @@ def _publish(broker: str, topic: str, key: str, envelope: dict) -> None:
     KafkaEventBroker(broker).publish(topic, key, envelope)
 
 
-def _consume_until(bootstrap: str, topic: str, handler, done: threading.Event, group: str) -> None:
+def _consume_until(
+    bootstrap: str, topic: str, handler, done: threading.Event, group: str, session_factory
+) -> None:
     """Run a consumer group until ``done`` is set; stop it either way."""
     consumer = EventConsumerThread(
         bootstrap_servers=bootstrap,
         group_id=group,
         topic=topic,
         handler=handler,
+        handler_name=AccountLifecycleHandler.handler_name,
+        dead_letters=SqlAlchemyDeadLetterStore(session_factory),
     )
     consumer.start()
     try:
@@ -86,7 +94,9 @@ class TestConsumingAccountEvents:
                 ledger.handle(envelope)
                 done.set()
 
-            _consume_until(kafka, topic, handler, done, own_group("ledger-it-account-events"))
+            _consume_until(
+                kafka, topic, handler, done, own_group("ledger-it-account-events"), session_factory
+            )
 
             assert _account_status(engine, ALICES_NUMBER) == "PENDING_ACTIVATION"
             assert count(engine, "outbox_events") == 1  # the provisioning was announced
@@ -107,33 +117,46 @@ class TestConsumingAccountEvents:
                 if len(handled) == 2:
                     done.set()
 
-            _consume_until(kafka, topic, handler, done, own_group("ledger-it-account-events"))
+            _consume_until(
+                kafka, topic, handler, done, own_group("ledger-it-account-events"), session_factory
+            )
 
             assert len(handled) == 2
             assert count(engine, "ledger_accounts") == 1
             assert count(engine, "outbox_events") == 1
             assert count(engine, "processed_events") == 1  # one event id, remembered once
 
-    def test_a_message_that_keeps_failing_is_reported_and_does_not_block_the_next(
-        self, kafka, caplog: pytest.LogCaptureFixture
+    def test_a_message_the_ledger_cannot_process_is_dead_lettered_and_does_not_block_the_next(
+        self, kafka, session_factory, engine, caplog: pytest.LogCaptureFixture
     ) -> None:
+        """An opening in a version the ledger does not speak: kept whole in the ledger's
+        own store, with why — and the events behind it on the topic are applied."""
         with own_topic(kafka) as topic:
-            _publish(kafka, topic, "poison", {"event_id": "not even an envelope"})
-            good = account_opened(uuid4(), ALICES_NUMBER, occurred_at=at(0))
+            newer = opening_v2(uuid4(), ALICES_NUMBER, occurred_at=at(0))
+            _publish(kafka, topic, newer["aggregate_id"], newer)
+            good = account_opened(uuid4(), CAROLS_NUMBER, occurred_at=at(0))
             _publish(kafka, topic, good["aggregate_id"], good)
-            ledger_ok, done = [], threading.Event()
+            ledger = AccountLifecycleHandler(lambda: SqlAlchemyUnitOfWork(session_factory))
+            done = threading.Event()
 
             def handler(envelope: dict) -> None:
-                if "schema_version" not in envelope:
-                    raise ValueError("malformed")
-                ledger_ok.append(envelope["event_id"])
+                ledger.handle(envelope)
                 done.set()
 
             with caplog.at_level(logging.ERROR, logger="app.infrastructure.events.delivery"):
-                _consume_until(kafka, topic, handler, done, own_group("ledger-it-poison"))
+                _consume_until(
+                    kafka, topic, handler, done, own_group("ledger-it-dead-letter"), session_factory
+                )
 
-            assert ledger_ok == [good["event_id"]]
-            assert "poison message" in caplog.text
+            assert "dead-lettered message" in caplog.text
+            assert count(engine, "dead_letter_events") == 1
+            assert read_row(
+                engine,
+                "SELECT event_id, failure, topic_offset FROM dead_letter_events",
+                {},
+            ) == (UUID(newer["event_id"]), "UNPROCESSABLE", 0)
+            assert _account_status(engine, CAROLS_NUMBER) == "PENDING_ACTIVATION"
+            assert count(engine, "ledger_accounts") == 1  # nothing of the newer opening was applied
 
 
 class TestPublishingTheLedgerEvents:
@@ -158,7 +181,9 @@ class TestPublishingTheLedgerEvents:
                 received.append(envelope)
                 done.set()
 
-            _consume_until(kafka, topic, handler, done, own_group("ledger-it-readers"))
+            _consume_until(
+                kafka, topic, handler, done, own_group("ledger-it-readers"), session_factory
+            )
             (envelope,) = received
             event = parse_event(envelope)
             assert (event.event_id, event.event_type, event.aggregate_id) == (

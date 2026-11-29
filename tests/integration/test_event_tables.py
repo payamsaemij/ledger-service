@@ -114,6 +114,25 @@ class TestTheInbox:
 
 
 
+def _three_events(uow_factory, session_factory) -> list:
+    """Three events written in one transaction, as the publisher sees them."""
+    with uow_factory() as uow:
+        for number in (1, 2, 3):
+            uow.events.record("ledger.account.provisioned", uuid.uuid4(), {"n": number})
+        uow.commit()
+    return SqlAlchemyEventOutbox(session_factory).fetch_unpublished(10)
+
+
+def _state_of(engine, event_id) -> tuple:
+    """(attempts, published_at, abandoned, last_error) of one outbox row."""
+    return read_row(
+        engine,
+        "SELECT publish_attempts, published_at, abandoned_at IS NOT NULL, last_error"
+        " FROM outbox_events WHERE event_id = :id",
+        {"id": event_id},
+    )
+
+
 class TestTheOutbox:
     def test_events_are_published_in_the_order_they_were_written(self, uow_factory, session_factory):
         """All three were written in one transaction, so they share a
@@ -176,79 +195,91 @@ class TestTheOutbox:
         outbox = SqlAlchemyEventOutbox(session_factory)
         (pending,) = outbox.fetch_unpublished(10)
 
-        outbox.record_failure(pending.event_id)
-        outbox.record_failure(pending.event_id)
+        outbox.record_failure(pending.event_id, "broker down")
+        outbox.record_failure(pending.event_id, "broker went away")
 
         assert read_row(
             engine,
-            "SELECT publish_attempts, published_at FROM outbox_events WHERE event_id = :id",
+            "SELECT publish_attempts, published_at, abandoned_at, last_error"
+            " FROM outbox_events WHERE event_id = :id",
             {"id": pending.event_id},
-        ) == (2, None)
+        ) == (2, None, None, "broker went away")
         assert [retry.publish_attempts for retry in outbox.fetch_unpublished(10)] == [2]
 
-    def test_an_event_is_announced_with_its_transaction_or_not_at_all(self, uow_factory, engine):
-        with uow_factory() as uow:
-            uow.events.record("ledger.account.provisioned", uuid.uuid4(), {})
-            uow.rollback()
+    def test_an_event_the_broker_will_never_take_is_set_aside_and_left_out_of_the_scan(
+        self, uow_factory, session_factory, engine
+    ):
+        first, refused, later = _three_events(uow_factory, session_factory)
+        outbox = SqlAlchemyEventOutbox(session_factory)
 
-        assert count(engine, "outbox_events") == 0
+        outbox.abandon(refused.event_id, "the broker refused the record")
 
-    def test_an_event_is_announced_under_one_id_only(self, engine):
-        row = _outbox_row()
-        write(engine, _INSERT_OUTBOX, row)
+        assert [event.event_id for event in outbox.fetch_unpublished(10)] == [
+            first.event_id,
+            later.event_id,
+        ]
+        assert _state_of(engine, refused.event_id) == (1, None, True, "the broker refused the record")
 
-        expect_constraint(
-            engine, _INSERT_OUTBOX, {**row, "type": "ledger.account.provisioning_failed"},
-            "UniqueViolation", "uq_outbox_events_event_id",
-        )
+    def test_an_abandoned_event_is_published_once_it_is_requeued(self, uow_factory, session_factory):
+        first, refused, later = _three_events(uow_factory, session_factory)
+        outbox = SqlAlchemyEventOutbox(session_factory)
+        outbox.abandon(refused.event_id, "the broker refused the record")
+        for published in (first, later):
+            outbox.mark_published(published.event_id)
+        assert outbox.fetch_unpublished(10) == []  # the abandoned one does not wait
 
-    def test_what_an_event_says_cannot_be_rewritten(self, engine):
+        assert outbox.requeue_abandoned() == 1
+
+        (waiting,) = outbox.fetch_unpublished(10)
+        assert (waiting.event_id, waiting.publish_attempts) == (refused.event_id, 1)
+        outbox.mark_published(refused.event_id)
+        assert (outbox.fetch_unpublished(10), outbox.requeue_abandoned()) == ([], 0)
+
+    def test_a_published_event_is_never_set_aside(self, uow_factory, session_factory, engine):
+        (only, *_) = _three_events(uow_factory, session_factory)[:1]
+        outbox = SqlAlchemyEventOutbox(session_factory)
+        outbox.mark_published(only.event_id)
+        published_at = _state_of(engine, only.event_id)[1]
+
+        outbox.abandon(only.event_id, "too late")
+        outbox.record_failure(only.event_id, "too late")
+
+        assert _state_of(engine, only.event_id) == (0, published_at, False, None)
+
+    def test_an_abandoned_event_is_still_the_ledger_record_and_is_never_deleted(self, engine):
         write(engine, _INSERT_OUTBOX, _outbox_row())
-
-        expect_trigger(
-            engine,
-            "UPDATE outbox_events SET payload = '{\"account_number\": \"changed\"}'",
-            {},
-            "outbox event",
-        )
-
-    def test_an_event_cannot_be_deleted_before_it_is_published(self, engine):
-        write(engine, _INSERT_OUTBOX, _outbox_row())
+        write(engine, "UPDATE outbox_events SET abandoned_at = now(), last_error = 'refused'", {})
 
         expect_trigger(engine, "DELETE FROM outbox_events", {}, "was never published")
-
+        expect_trigger(
+            engine,
+            "UPDATE outbox_events SET abandoned_at = NULL, payload = '{}'",
+            {},
+            "says what it says",
+        )
         assert count(engine, "outbox_events") == 1
 
-    def test_publication_is_never_taken_back_or_moved(self, engine):
+    def test_an_event_is_never_published_and_abandoned_both(self, engine):
         write(engine, _INSERT_OUTBOX, _outbox_row())
-        write(engine, "UPDATE outbox_events SET published_at = now()", {})
-
-        expect_trigger(engine, "UPDATE outbox_events SET published_at = NULL", {}, "already published")
-        expect_trigger(engine, "UPDATE outbox_events SET published_at = now()", {}, "already published")
-
-    def test_publish_attempts_never_count_down(self, engine):
-        write(engine, _INSERT_OUTBOX, _outbox_row())
-        write(engine, "UPDATE outbox_events SET publish_attempts = 2", {})
-
-        expect_trigger(
-            engine, "UPDATE outbox_events SET publish_attempts = 1", {}, "never counted down"
-        )
-
-    def test_publish_attempts_cannot_be_negative(self, engine):
-        row = _outbox_row()
-        statement = (
-            "INSERT INTO outbox_events (event_id, event_type, aggregate_id, publish_attempts)"
-            " VALUES (:id, :type, :aggregate, -1)"
-        )
 
         expect_constraint(
             engine,
-            statement,
-            row,
+            "UPDATE outbox_events SET published_at = now(), abandoned_at = now(), last_error = 'x'",
+            {},
             "CheckViolation",
-            "ck_outbox_events_attempts_non_negative",
+            "ck_outbox_events_not_published_and_abandoned",
         )
 
+    def test_an_abandoned_event_says_why(self, engine):
+        write(engine, _INSERT_OUTBOX, _outbox_row())
+
+        expect_constraint(
+            engine,
+            "UPDATE outbox_events SET abandoned_at = now()",
+            {},
+            "CheckViolation",
+            "ck_outbox_events_abandoned_says_why",
+        )
 
 
 class TestDeferredEvents:

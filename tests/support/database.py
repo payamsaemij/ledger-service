@@ -45,7 +45,7 @@ LEDGER_ROLE = "ledger_user"
 ALL_TABLES = (
     "ledger_accounts, journal_entries, journal_lines, posting_operations,"
     " reservations, reservation_status_history,"
-    " outbox_events, processed_events, deferred_account_events"
+    " outbox_events, processed_events, deferred_account_events, dead_letter_events"
 )
 
 
