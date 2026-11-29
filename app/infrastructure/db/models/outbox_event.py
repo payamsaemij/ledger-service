@@ -4,6 +4,11 @@ envelope's ``event_id`` — minted at write time, so it is stable across
 publish retries (at-least-once delivery). ``position`` is the order the
 events were written in: the database numbers the rows itself, because
 every row of one transaction carries the same ``created_at``.
+
+``abandoned_at`` marks an event the broker will never take as it is: the
+publisher set it aside instead of retrying it forever, and it is not
+fetched again until it is re-queued. ``last_error`` says why the last
+publish failed.
 """
 
 import uuid
@@ -17,6 +22,7 @@ from sqlalchemy import (
     Index,
     Integer,
     String,
+    Text,
     Uuid,
     func,
     text,
@@ -33,11 +39,16 @@ class OutboxEventModel(Base):
     __tablename__ = "outbox_events"
     __table_args__ = (
         CheckConstraint("publish_attempts >= 0", name="attempts_non_negative"),
-        # The publisher's polling scan: the oldest unpublished rows first.
+        CheckConstraint(
+            "abandoned_at IS NULL OR published_at IS NULL", name="not_published_and_abandoned"
+        ),
+        CheckConstraint("abandoned_at IS NULL OR last_error IS NOT NULL", name="abandoned_says_why"),
+        # The publisher's polling scan: the oldest waiting rows first. An
+        # abandoned row does not wait.
         Index(
             "ix_outbox_events_unpublished",
             "position",
-            postgresql_where=text("published_at IS NULL"),
+            postgresql_where=text("published_at IS NULL AND abandoned_at IS NULL"),
         ),
     )
 
@@ -53,3 +64,8 @@ class OutboxEventModel(Base):
     )
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     publish_attempts: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    #: Why the last publish failed; written with every failed attempt.
+    last_error: Mapped[str | None] = mapped_column(Text)
+    #: When the publisher gave the event up as unpublishable; ``None`` while
+    #: it is waiting or once it is published.
+    abandoned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

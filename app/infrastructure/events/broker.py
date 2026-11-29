@@ -1,9 +1,11 @@
 """Publishing the ledger's events to Kafka: the ``EventBroker`` adapter.
 
 Only kafka-python-ng talks to the broker, and only from this package. The
-adapter fails soft: a broker outage raises out of ``publish`` — the
-publisher counts a failed attempt and retries the row on a later cycle —
-and the process itself never crashes.
+adapter fails soft: when the broker could not take an event now, ``publish``
+raises and the publisher counts a failed attempt — the row is retried on a
+later cycle and the process itself never crashes because the broker is
+down. When the event itself cannot be published it says so
+(``EventUnpublishableError``), and the publisher sets the row aside.
 """
 
 import json
@@ -11,8 +13,17 @@ import logging
 from collections.abc import Mapping
 
 from kafka import KafkaProducer
+from kafka.errors import MessageSizeTooLargeError
+
+from app.application.ledger.exceptions import EventUnpublishableError
 
 logger = logging.getLogger(__name__)
+
+#: What the broker says when the record itself is at fault. It will say the
+#: same thing every time, so the event is set aside instead of retried.
+#: Everything else it can say is about now — no broker, no leader, not
+#: enough replicas, a timeout — and passes as it is: those rows are retried.
+_REFUSED_RECORD = (MessageSizeTooLargeError,)
 
 
 class KafkaEventBroker:
@@ -36,14 +47,18 @@ class KafkaEventBroker:
         self._producer: KafkaProducer | None = None
 
     def publish(self, topic: str, key: str, envelope: Mapping[str, object]) -> None:
+        try:
+            key_bytes = key.encode("utf-8")
+            record = json.dumps(dict(envelope)).encode("utf-8")
+        except (TypeError, ValueError) as error:
+            raise EventUnpublishableError(f"the event cannot be serialized: {error}") from error
         producer = self._producer_or_create()
         try:
-            future = producer.send(
-                topic,
-                key=key.encode("utf-8"),
-                value=json.dumps(dict(envelope)).encode("utf-8"),
-            )
+            future = producer.send(topic, key=key_bytes, value=record)
             future.get(timeout=self._send_timeout_seconds)
+        except _REFUSED_RECORD as error:
+            self.close()
+            raise EventUnpublishableError(f"the broker refused the record: {error}") from error
         except Exception:
             # The producer's state is unknowable after a failure: drop it so
             # the next publish reconnects from scratch.

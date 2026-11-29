@@ -46,7 +46,10 @@ class SqlAlchemyEventOutbox:
         with self._session_factory() as session:
             models = session.scalars(
                 select(OutboxEventModel)
-                .where(OutboxEventModel.published_at.is_(None))
+                .where(
+                    OutboxEventModel.published_at.is_(None),
+                    OutboxEventModel.abandoned_at.is_(None),
+                )
                 .order_by(OutboxEventModel.position)
                 .limit(limit)
             ).all()
@@ -70,10 +73,32 @@ class SqlAlchemyEventOutbox:
                 .values(published_at=func.now())
             )
 
-    def record_failure(self, event_id: UUID) -> None:
+    def record_failure(self, event_id: UUID, error: str) -> None:
+        self._count_failure(event_id, error, set_aside=False)
+
+    def abandon(self, event_id: UUID, error: str) -> None:
+        self._count_failure(event_id, error, set_aside=True)
+
+    def _count_failure(self, event_id: UUID, error: str, *, set_aside: bool) -> None:
+        """One failed attempt more, with its reason; only a row that still waits changes."""
+        values: dict[str, object] = {
+            "publish_attempts": OutboxEventModel.publish_attempts + 1,
+            "last_error": error,
+        }
+        if set_aside:
+            values["abandoned_at"] = func.now()
         with self._session_factory() as session, session.begin():
             session.execute(
                 update(OutboxEventModel)
-                .where(OutboxEventModel.event_id == event_id)
-                .values(publish_attempts=OutboxEventModel.publish_attempts + 1)
+                .where(OutboxEventModel.event_id == event_id, OutboxEventModel.published_at.is_(None))
+                .values(**values)
             )
+
+    def requeue_abandoned(self) -> int:
+        with self._session_factory() as session, session.begin():
+            result = session.execute(
+                update(OutboxEventModel)
+                .where(OutboxEventModel.abandoned_at.is_not(None))
+                .values(abandoned_at=None)
+            )
+        return int(result.rowcount or 0)

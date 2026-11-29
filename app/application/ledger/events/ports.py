@@ -7,14 +7,19 @@
   event it has already processed, so a redelivered one has no effect twice.
 - The events that arrived before the account they belong to
   (``DeferredAccountEvents``), which wait there until it exists.
+- The DEAD LETTERS (``DeadLetterRecorder`` to keep one, ``DeadLetterStore``
+  to find and replay them): the messages the consumer gave up on, kept
+  whole until they are applied.
 
 The unit of work (``app.application.ledger.ports``) carries the three that
-must be written in a transaction; the publisher uses the other two.
+must be written in a transaction; the publisher, the consumer's delivery
+policy and the replay use the others, each in transactions of their own.
 """
 
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from typing import Protocol
 from uuid import UUID
 
@@ -49,7 +54,12 @@ class ProcessedEventLog(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class DeferredAccountEvent:
-    """A status event that reached the ledger before the account it talks about."""
+    """A status event that reached the ledger before the account it talks about.
+
+    ``payload`` is the status change in the terms the ledger applies it in:
+    ``account_id`` and ``new_status``. Whatever version said it, it was
+    settled when the event arrived — not when it is applied.
+    """
 
     event_id: UUID
     account_id: UUID
@@ -100,30 +110,127 @@ class EventOutbox(Protocol):
     """The background publisher's view of the outbox, in transactions of its own."""
 
     def fetch_unpublished(self, limit: int) -> list[PendingOutboxEvent]:
-        """Oldest unpublished rows first, at most ``limit``."""
+        """The rows that wait to be published, oldest first, at most ``limit``.
+
+        An abandoned row does not wait: it was set aside, until it is
+        re-queued.
+        """
         ...
 
     def mark_published(self, event_id: UUID) -> None: ...
 
-    def record_failure(self, event_id: UUID) -> None: ...
+    def record_failure(self, event_id: UUID, error: str) -> None:
+        """Count one failed publish of a row that goes on waiting, and keep why."""
+        ...
+
+    def abandon(self, event_id: UUID, error: str) -> None:
+        """Count one failed publish and set the row aside.
+
+        For an event the broker will never take as it is: the row stays in
+        the outbox, with the reason, until it is re-queued.
+        """
+        ...
+
+    def requeue_abandoned(self) -> int:
+        """Every abandoned row back to waiting; returns how many there were."""
+        ...
 
 
 class EventBroker(Protocol):
     """Publish port over the broker (acks=all).
 
-    Raises on any failure — the publisher then counts a failed attempt and
-    retries the row on a later cycle; the application never crashes because
-    of a broker outage.
+    Raises ``EventUnpublishableError`` when the event itself cannot be
+    published and never will be as it is: the publisher sets its row aside.
+    Raises anything else when the broker could not take the event now: the
+    publisher counts a failed attempt and the row is retried for as long as
+    it takes. The application never crashes because of a broker outage.
     """
 
     def publish(self, topic: str, key: str, envelope: Mapping[str, object]) -> None: ...
 
+
+class Failure(str, Enum):
+    """Why the ledger gave up on a message."""
+
+    UNPROCESSABLE = "UNPROCESSABLE"
+    RETRIES_EXHAUSTED = "RETRIES_EXHAUSTED"
+
+
+@dataclass(frozen=True, slots=True)
+class DeadLetter:
+    """A message the consumer gave up on, on its way to where such messages are kept.
+
+    ``value`` is the message as it arrived. The rest says where it came
+    from, what it claimed to be, and why it ended here; ``attempts`` is how
+    many deliveries it had. ``event_id`` is ``None`` when the message did
+    not carry a usable one — it is recognised by where it came from then.
+    """
+
+    event_id: UUID | None
+    topic: str
+    partition: int
+    offset: int
+    key: str | None
+    value: str
+    #: The handler that gave up on it (its inbox identity).
+    handler_name: str
+    event_type: str | None
+    schema_version: int | None
+    failure: Failure
+    reason: str
+    attempts: int
+
+
+class DeadLetterRecorder(Protocol):
+    """Where a message the consumer gave up on is kept, in a transaction of its own.
+
+    ``True`` when this call kept it. ``False`` when it is kept already —
+    the same message, delivered again — and there is nothing to do.
+    """
+
+    def record(self, dead_letter: DeadLetter) -> bool: ...
+
+
+@dataclass(frozen=True, slots=True)
+class KeptDeadLetter:
+    """A dead letter as the replay finds it: kept, and not applied yet."""
+
+    dead_letter_id: UUID
+    event_id: UUID | None
+    event_type: str | None
+    value: str
+    failure: Failure
+    reason: str
+    attempts: int
+    failed_at: datetime
+    replay_attempts: int
+    last_error: str | None
+
+
+class DeadLetterStore(DeadLetterRecorder, Protocol):
+    """The dead letters, for the replay: what is kept and was not applied."""
+
+    def pending(self, limit: int) -> tuple[KeptDeadLetter, ...]:
+        """Kept first and not applied yet, oldest first, at most ``limit``."""
+        ...
+
+    def mark_replayed(self, dead_letter_id: UUID) -> None:
+        """A replay handled it: it is applied, or was applied already."""
+
+    def mark_replay_failed(self, dead_letter_id: UUID, error: str) -> None:
+        """A replay failed: the message goes on waiting, with why."""
+
 __all__ = [
+    "DeadLetter",
+    "DeadLetterRecorder",
+    "DeadLetterStore",
     "DeferredAccountEvent",
     "DeferredAccountEvents",
     "EventBroker",
     "EventOutbox",
     "EventRecorder",
+    "Failure",
+    "KeptDeadLetter",
     "PendingOutboxEvent",
     "ProcessedEventLog",
 ]
