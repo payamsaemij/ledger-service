@@ -13,12 +13,18 @@ bank-account id: every event about one bank account lands in order.
 - ``ledger.account.closing``: Account Service closed the bank account while
   funds were still in the ledger. Money can now only leave the account, and
   the ledger account is closed by the posting that empties it.
+
+Event versions. Every event leaves in version 1 of its contract, as
+``PUBLISHED_VERSIONS`` says. A payload never changes under the version it
+was published with — a consumer may have learned its exact shape — so
+changing one means a new version there and consumers that speak it.
 """
 
 from uuid import UUID
 
-from app.application.ledger.events.envelope import build_envelope
+from app.application.ledger.events.envelope import SCHEMA_VERSION, build_envelope
 from app.application.ledger.events.ports import EventRecorder, PendingOutboxEvent
+from app.application.ledger.exceptions import EventUnpublishableError
 from app.domain.ledger.accounts.account import LedgerAccount
 
 PRODUCER_NAME = "ledger-service"
@@ -27,13 +33,29 @@ ACCOUNT_PROVISIONED = "ledger.account.provisioned"
 ACCOUNT_PROVISIONING_FAILED = "ledger.account.provisioning_failed"
 ACCOUNT_CLOSING = "ledger.account.closing"
 
+#: The version of the contract each event the ledger announces is published in.
+PUBLISHED_VERSIONS: dict[str, int] = {
+    ACCOUNT_PROVISIONED: SCHEMA_VERSION,
+    ACCOUNT_PROVISIONING_FAILED: SCHEMA_VERSION,
+    ACCOUNT_CLOSING: SCHEMA_VERSION,
+}
+
 
 def envelope_of(row: PendingOutboxEvent) -> dict[str, object]:
     """Wrap an outbox row of the ledger's in the wire envelope.
 
     ``event_id`` is the id minted when the row was written, so a publish
     that is retried is the same event to every consumer.
+
+    Raises ``EventUnpublishableError`` for an event type no version is
+    declared for: without one, nothing can say which contract the event has.
     """
+    try:
+        version = PUBLISHED_VERSIONS[row.event_type]
+    except KeyError:
+        raise EventUnpublishableError(
+            f"no version is declared for the event type {row.event_type!r}"
+        ) from None
     return build_envelope(
         event_id=row.event_id,
         event_type=row.event_type,
@@ -41,6 +63,7 @@ def envelope_of(row: PendingOutboxEvent) -> dict[str, object]:
         occurred_at=row.created_at,
         payload=row.payload,
         producer=PRODUCER_NAME,
+        schema_version=version,
     )
 
 

@@ -10,14 +10,17 @@ The handler takes a message as it comes off the topic, so every test
 starts from what Account Service sends.
 """
 
-import json
 from uuid import UUID, uuid4
 
 import pytest
 
 from app.application.ledger.commands.post_journal import PostJournalCommand, PostJournalHandler
 from app.application.ledger.events.account_events import AccountLifecycleHandler
-from app.application.ledger.exceptions import ConflictingAccountEventError, MalformedEventError
+from app.application.ledger.exceptions import (
+    ConflictingAccountEventError,
+    MalformedEventError,
+    UnprocessableEventError,
+)
 from app.application.ledger.posting import PostingVerdict
 from app.domain.ledger import (
     CUSTOMER_DEPOSITS_CONTROL,
@@ -33,7 +36,7 @@ from tests.support.events import (
     account_opened,
     account_status_changed,
     at,
-    on_the_wire,
+    deliver,
 )
 from tests.support.ledger import CASH, irr, line, operation
 from tests.unit.application.fakes import InMemoryStore, InMemoryUnitOfWork
@@ -60,14 +63,9 @@ def _id_of(message: dict) -> UUID:
     return UUID(str(message["event_id"]))
 
 
-def _deliver(handler: AccountLifecycleHandler, message: dict) -> None:
-    """A message as the consumer hands it over: decoded from the topic."""
-    handler.handle(json.loads(on_the_wire(message)))
-
-
 def _activated(handler: AccountLifecycleHandler, bank_account: UUID) -> None:
-    _deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
-    _deliver(
+    deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
+    deliver(
         handler,
         account_status_changed(
             bank_account, "ACTIVE", previous_status="PENDING_ACTIVATION", occurred_at=at(30)
@@ -92,7 +90,7 @@ class TestAnAccountIsOpened:
         store, handler = _ledger()
         bank_account = uuid4()
 
-        _deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
+        deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
 
         account = _account(store)
         assert account.bank_account_id == bank_account
@@ -108,7 +106,7 @@ class TestAnAccountIsOpened:
         store, handler = _ledger()
         bank_account = uuid4()
 
-        _deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
+        deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
 
         assert _announced(store) == [
             (
@@ -128,8 +126,8 @@ class TestAnAccountIsOpened:
         bank_account = uuid4()
         message = account_opened(bank_account, "not a number!", occurred_at=at(0))
 
-        _deliver(handler, message)
-        _deliver(handler, message)
+        deliver(handler, message)
+        deliver(handler, message)
 
         assert store.accounts == {}
         ((announced, payload),) = _announced(store)
@@ -146,8 +144,8 @@ class TestAnAccountIsOpened:
         store, handler = _ledger()
         bank_account = uuid4()
 
-        _deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
-        _deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
+        deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
+        deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
 
         assert list(store.accounts) == [AccountReference(ALICES_NUMBER)]
         assert _announced(store) == _announced(store)[:1]
@@ -163,13 +161,15 @@ class TestAnAccountIsOpened:
     ) -> None:
         store, handler = _ledger()
         bank_account = uuid4()
-        _deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
+        deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
         contradiction = account_opened(
             uuid4() if account == "another" else bank_account, number, occurred_at=at(1)
         )
 
-        with pytest.raises(ConflictingAccountEventError, match="contradicts the ledger"):
-            _deliver(handler, contradiction)
+        with pytest.raises(ConflictingAccountEventError, match="contradicts the ledger") as refused:
+            deliver(handler, contradiction)
+        # The event's own fault: the consumer dead-letters it at once instead of retrying it.
+        assert isinstance(refused.value, UnprocessableEventError)
 
         # Nothing of it survives: not an account, not an announcement, not a memory.
         assert list(store.accounts) == [AccountReference(ALICES_NUMBER)]
@@ -181,7 +181,7 @@ class TestAnAccountIsOpened:
         message = account_status_changed(uuid4(), "ACTIVE", previous_status=None, occurred_at=at(0))
         message["event_type"] = "account.holders.changed"
 
-        _deliver(handler, message)
+        deliver(handler, message)
 
         assert (store.accounts, store.outbox, store.deferred) == ({}, [], {})
         assert store.processed[_id_of(message)] == (HANDLER, "ignored event_type 'account.holders.changed'")
@@ -191,9 +191,9 @@ class TestAStatusIsReported:
     def test_it_becomes_the_account_status(self) -> None:
         store, handler = _ledger()
         bank_account = uuid4()
-        _deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
+        deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
 
-        _deliver(
+        deliver(
             handler,
             account_status_changed(
                 bank_account, "ACTIVE", previous_status="PENDING_ACTIVATION", occurred_at=at(60)
@@ -208,9 +208,9 @@ class TestAStatusIsReported:
         """The activation in between never arrived: Account Service's latest word wins."""
         store, handler = _ledger()
         bank_account = uuid4()
-        _deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
+        deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
 
-        _deliver(
+        deliver(
             handler,
             account_status_changed(
                 bank_account, "BLOCKED", previous_status="ACTIVE", occurred_at=at(90)
@@ -222,13 +222,13 @@ class TestAStatusIsReported:
     def test_a_redelivered_event_changes_nothing_twice(self) -> None:
         store, handler = _ledger()
         bank_account = uuid4()
-        _deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
+        deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
         message = account_status_changed(
             bank_account, "FROZEN", previous_status="PENDING_ACTIVATION", occurred_at=at(30)
         )
 
-        _deliver(handler, message)
-        _deliver(handler, message)
+        deliver(handler, message)
+        deliver(handler, message)
 
         assert _account(store).status is LedgerAccountStatus.FROZEN
         assert list(store.processed.values()).count((HANDLER, "reported FROZEN")) == 1
@@ -237,8 +237,8 @@ class TestAStatusIsReported:
         """A freeze was announced, then an older activation was redelivered."""
         store, handler = _ledger()
         bank_account = uuid4()
-        _deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
-        _deliver(
+        deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
+        deliver(
             handler,
             account_status_changed(
                 bank_account, "FROZEN", previous_status="PENDING_ACTIVATION", occurred_at=at(30)
@@ -248,7 +248,7 @@ class TestAStatusIsReported:
             bank_account, "ACTIVE", previous_status="PENDING_ACTIVATION", occurred_at=at(10)
         )
 
-        _deliver(handler, stale)
+        deliver(handler, stale)
 
         account = _account(store)
         assert (account.status, account.status_changed_at) == (LedgerAccountStatus.FROZEN, at(30))
@@ -258,13 +258,14 @@ class TestAStatusIsReported:
         """A status Account Service may add one day: reported, never guessed at."""
         store, handler = _ledger()
         bank_account = uuid4()
-        _deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
+        deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
         future = account_status_changed(
             bank_account, "DORMANT", previous_status="PENDING_ACTIVATION", occurred_at=at(30)
         )
 
-        with pytest.raises(MalformedEventError, match="DORMANT"):
-            _deliver(handler, future)
+        with pytest.raises(MalformedEventError, match="DORMANT") as refused:
+            deliver(handler, future)
+        assert isinstance(refused.value, UnprocessableEventError)  # dead-lettered at once, never retried
 
         assert _id_of(future) not in store.processed  # left for the consumer to report
         assert _account(store).status is LedgerAccountStatus.PENDING_ACTIVATION
@@ -275,7 +276,7 @@ class TestAStatusIsReported:
         _activated(handler, bank_account)
         _fund(store, ALICES_NUMBER, 100)
 
-        _deliver(
+        deliver(
             handler,
             account_status_changed(
                 bank_account, "CLOSED", previous_status="ACTIVE", occurred_at=at(60)
@@ -298,7 +299,7 @@ class TestAStatusIsReported:
         bank_account = uuid4()
         _activated(handler, bank_account)
 
-        _deliver(
+        deliver(
             handler,
             account_status_changed(
                 bank_account, "CLOSED", previous_status="ACTIVE", occurred_at=at(60)
@@ -312,7 +313,7 @@ class TestAStatusIsReported:
         store, handler = _ledger()
         bank_account = uuid4()
         _activated(handler, bank_account)
-        _deliver(
+        deliver(
             handler,
             account_status_changed(
                 bank_account, "CLOSED", previous_status="ACTIVE", occurred_at=at(60)
@@ -322,7 +323,7 @@ class TestAStatusIsReported:
             bank_account, "ACTIVE", previous_status="FROZEN", occurred_at=at(90)
         )
 
-        _deliver(handler, late)
+        deliver(handler, late)
 
         assert _account(store).status is LedgerAccountStatus.CLOSED
         assert _id_of(late) in store.processed  # read once; it will not be read again
@@ -336,7 +337,7 @@ class TestAnEventArrivesTooEarly:
             bank_account, "ACTIVE", previous_status="PENDING_ACTIVATION", occurred_at=at(30)
         )
 
-        _deliver(handler, message)
+        deliver(handler, message)
 
         assert (store.accounts, store.outbox) == ({}, [])
         (waiting,) = [holder.event for holder in store.deferred.values()]
@@ -354,8 +355,8 @@ class TestAnEventArrivesTooEarly:
             bank_account, "ACTIVE", previous_status="PENDING_ACTIVATION", occurred_at=at(30)
         )
 
-        _deliver(handler, message)
-        _deliver(handler, message)
+        deliver(handler, message)
+        deliver(handler, message)
 
         assert list(store.deferred) == [_id_of(message)]
 
@@ -365,9 +366,9 @@ class TestAnEventArrivesTooEarly:
         activation = account_status_changed(
             bank_account, "ACTIVE", previous_status="PENDING_ACTIVATION", occurred_at=at(30)
         )
-        _deliver(handler, activation)
+        deliver(handler, activation)
 
-        _deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
+        deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
 
         account = _account(store)
         assert (account.status, account.status_changed_at) == (LedgerAccountStatus.ACTIVE, at(30))
@@ -379,14 +380,14 @@ class TestAnEventArrivesTooEarly:
         store, handler = _ledger()
         bank_account = uuid4()
         for second, status in ((90, "BLOCKED"), (30, "ACTIVE"), (60, "FROZEN")):
-            _deliver(
+            deliver(
                 handler,
                 account_status_changed(
                     bank_account, status, previous_status="…", occurred_at=at(second)
                 ),
             )
 
-        _deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
+        deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(0)))
 
         account = _account(store)
         assert (account.status, account.status_changed_at) == (LedgerAccountStatus.BLOCKED, at(90))
@@ -401,9 +402,9 @@ class TestAnEventArrivesTooEarly:
         too_old = account_status_changed(
             bank_account, "ACTIVE", previous_status=None, occurred_at=at(3)
         )
-        _deliver(handler, too_old)
+        deliver(handler, too_old)
 
-        _deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(5)))
+        deliver(handler, account_opened(bank_account, ALICES_NUMBER, occurred_at=at(5)))
 
         account = _account(store)
         assert (account.status, account.status_changed_at) == (
@@ -416,12 +417,12 @@ class TestAnEventArrivesTooEarly:
     def test_waiting_events_of_other_accounts_keep_waiting(self) -> None:
         store, handler = _ledger()
         alices, carols = uuid4(), uuid4()
-        _deliver(
+        deliver(
             handler,
             account_status_changed(carols, "ACTIVE", previous_status=None, occurred_at=at(30)),
         )
 
-        _deliver(handler, account_opened(alices, ALICES_NUMBER, occurred_at=at(0)))
+        deliver(handler, account_opened(alices, ALICES_NUMBER, occurred_at=at(0)))
 
         assert _account(store).status is LedgerAccountStatus.PENDING_ACTIVATION
         (waiting,) = store.deferred.values()
@@ -440,11 +441,11 @@ class TestWhatSurvivesAFailure:
 
         store.before_commit = database_goes_down
         with pytest.raises(RuntimeError, match="connection lost"):
-            _deliver(handler, message)
+            deliver(handler, message)
 
         assert (store.accounts, store.outbox, store.processed, store.deferred) == ({}, [], {}, {})
         store.before_commit = None
-        _deliver(handler, message)
+        deliver(handler, message)
 
         assert list(store.accounts) == [AccountReference(ALICES_NUMBER)]
         assert len(store.outbox) == 1

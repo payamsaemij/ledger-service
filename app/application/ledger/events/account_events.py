@@ -31,20 +31,47 @@ Every event is one transaction: its effect, its inbox row and whatever
 the ledger announces are committed together or not at all. A failure the
 ledger does not expect (the database is down) therefore brings the whole
 event back with the next delivery; nothing half of it survives.
+
+Event versions. The envelope's ``schema_version`` is the version of the
+event's contract, and the versions the ledger speaks are one table,
+``AccountLifecycleHandler.SUPPORTED``: an event type and a version, and
+what applies it. A producer is never upgraded at the same instant as its
+consumers, so two versions of one event are on the topic for a while, and
+a ledger that speaks both applies either. A version it does not speak is
+refused as it is (``UnsupportedEventVersionError``) and never guessed at:
+the message is dead-lettered, and a replay applies it once a ledger that
+speaks the version is running. An event of a type the ledger does not act
+on is ignored, whatever its version.
+
+Whatever its version, a status change that has to wait for its account is
+kept in the terms the ledger applies it in later (``account_id`` and
+``new_status``): what a version means is settled when the event arrives,
+not when it is applied.
 """
 
 import logging
 from collections.abc import Callable, Mapping
 from datetime import datetime
+from typing import ClassVar, Self
 from uuid import UUID
 
-from app.application.ledger.events.envelope import Event, parse_event, text_field, uuid_field
+from app.application.ledger.events.envelope import (
+    SCHEMA_VERSION,
+    Event,
+    parse_event,
+    text_field,
+    uuid_field,
+)
 from app.application.ledger.events.ledger_events import (
     record_account_closing,
     record_account_provisioned,
     record_provisioning_failed,
 )
-from app.application.ledger.exceptions import ConflictingAccountEventError, MalformedEventError
+from app.application.ledger.exceptions import (
+    ConflictingAccountEventError,
+    MalformedEventError,
+    UnsupportedEventVersionError,
+)
 from app.application.ledger.ports import UnitOfWork
 from app.domain.ledger import (
     BANK_ACCOUNT_STATUSES,
@@ -80,14 +107,24 @@ class AccountLifecycleHandler:
     def handle(self, message: object) -> None:
         """Process one message; a redelivery of a processed event has no effect."""
         event = parse_event(message)
-        if event.event_type == ACCOUNT_OPENED:
-            self._account_opened(event)
-        elif event.event_type == ACCOUNT_STATUS_CHANGED:
-            self._account_status_changed(event)
-        else:
+        apply = self.SUPPORTED.get((event.event_type, event.schema_version))
+        if apply is None:
+            spoken = self._versions_spoken(event.event_type)
+            if spoken:
+                # An event the ledger follows, in a version it does not speak.
+                raise UnsupportedEventVersionError(
+                    event.event_type, event.schema_version, spoken
+                )
             self._remember(event.event_id, note=f"ignored event_type {event.event_type!r}")
+            return
+        apply(self, event)
 
-    # -- account.opened -------------------------------------------------------
+    def _versions_spoken(self, event_type: str) -> list[int]:
+        return sorted(
+            version for followed, version in self.SUPPORTED if followed == event_type
+        )
+
+    # -- account.opened, version 1 -------------------------------------------
 
     def _account_opened(self, event: Event) -> None:
         bank_account_id = uuid_field(event.payload, "account_id")
@@ -166,7 +203,7 @@ class AccountLifecycleHandler:
             f" {under_number.bank_account_id if under_number is not None else None}"
         )
 
-    # -- account.status.changed ----------------------------------------------
+    # -- account.status.changed, version 1 -----------------------------------
 
     def _account_status_changed(self, event: Event) -> None:
         bank_account_id = uuid_field(event.payload, "account_id")
@@ -209,6 +246,14 @@ class AccountLifecycleHandler:
         with self._uow_factory() as uow:
             uow.inbox.record(event_id, handler_name=HANDLER_NAME, note=note)
             uow.commit()
+
+    #: The event versions the ledger speaks: (event type, ``schema_version``)
+    #: and what applies such an event to this handler. A new version of an
+    #: event is written beside the others and put here — nothing else changes.
+    SUPPORTED: ClassVar[dict[tuple[str, int], Callable[[Self, Event], None]]] = {
+        (ACCOUNT_OPENED, SCHEMA_VERSION): _account_opened,
+        (ACCOUNT_STATUS_CHANGED, SCHEMA_VERSION): _account_status_changed,
+    }
 
 
 def _status_field(payload: Mapping[str, object]) -> LedgerAccountStatus:

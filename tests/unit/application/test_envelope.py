@@ -1,10 +1,17 @@
 """The wire envelope: what the ledger accepts as an event, and what it sends."""
 
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
-from app.application.ledger.events.envelope import FIELDS, build_envelope, parse_event
+from app.application.ledger.events.envelope import (
+    EVENT_TYPE_MAX_LENGTH,
+    FIELDS,
+    EventIdentity,
+    build_envelope,
+    identify,
+    parse_event,
+)
 from app.application.ledger.exceptions import MalformedEventError
 from tests.support.events import account_status_changed, at
 
@@ -28,6 +35,7 @@ def test_an_envelope_is_taken_apart_into_an_event() -> None:
         "account-service",
         {"account_id": str(BANK_ACCOUNT), "previous_status": "PENDING_ACTIVATION", "new_status": "ACTIVE"},
     )
+    assert event.schema_version == 1  # read, not judged: which versions the ledger speaks is the handler's business
 
 
 @pytest.mark.parametrize("field", FIELDS)
@@ -52,12 +60,48 @@ def test_only_a_json_object_can_be_an_event(message, reason: str) -> None:
         parse_event(message)
 
 
-@pytest.mark.parametrize("version", [2, 0, "1", None])
-def test_another_schema_version_is_not_understood(version) -> None:
-    message = {**_a_status_event(), "schema_version": version}
+def test_the_version_is_read_without_being_judged() -> None:
+    """A newer producer's event is not malformed; it is for the handler to speak or refuse."""
+    event = parse_event({**_a_status_event(), "schema_version": 2})
 
-    with pytest.raises(MalformedEventError, match="unsupported schema_version"):
-        parse_event(message)
+    assert event.schema_version == 2
+
+
+@pytest.mark.parametrize("version", [0, -1, "1", 1.0, True, None])
+def test_a_version_that_is_not_a_positive_whole_number_is_not_an_event(version) -> None:
+    with pytest.raises(MalformedEventError, match="schema_version"):
+        parse_event({**_a_status_event(), "schema_version": version})
+
+
+class TestWhatAMessageSaysItIs:
+    """``identify`` is for the record kept of a message the ledger could not process."""
+
+    def test_an_event_is_identified_by_its_id_its_type_and_its_version(self) -> None:
+        message = {**_a_status_event(), "schema_version": 3}
+
+        assert identify(message) == EventIdentity(
+            UUID(message["event_id"]), "account.status.changed", 3
+        )
+
+    @pytest.mark.parametrize(
+        "message",
+        [b"not json", [], "text", None, {}, {"event_id": "not a uuid", "schema_version": "1"}],
+    )
+    def test_a_message_that_says_nothing_usable_is_identified_by_nothing(self, message) -> None:
+        assert identify(message) == EventIdentity(None, None, None)
+
+    def test_whatever_is_usable_is_believed_and_no_more(self) -> None:
+        message = {"event_id": "not a uuid", "event_type": "a" * 100, "schema_version": True}
+
+        identity = identify(message)
+
+        assert identity == EventIdentity(None, "a" * EVENT_TYPE_MAX_LENGTH, None)
+        assert identity.event_type == "a" * 64  # no more of a type than the ledger keeps
+
+    def test_a_partly_readable_message_keeps_what_it_has(self) -> None:
+        message = {"event_id": str(uuid4()), "event_type": 7, "schema_version": 2}
+
+        assert identify(message) == EventIdentity(UUID(message["event_id"]), None, 2)
 
 
 @pytest.mark.parametrize("field", ["event_id", "aggregate_id"])
@@ -114,4 +158,18 @@ def test_what_the_ledger_sends_is_the_same_envelope() -> None:
     assert (sent["schema_version"], sent["producer"]) == (1, "ledger-service")
     # Round trip: the ledger's own envelope parses by the same strict rule.
     parsed = parse_event(sent)
-    assert (parsed.event_id, parsed.aggregate_id) == (event_id, aggregate_id)
+    assert (parsed.event_id, parsed.aggregate_id, parsed.schema_version) == (event_id, aggregate_id, 1)
+
+
+def test_the_version_declared_for_an_event_is_the_one_it_leaves_in() -> None:
+    sent = build_envelope(
+        event_id=uuid4(),
+        event_type="ledger.account.provisioned",
+        aggregate_id=uuid4(),
+        occurred_at=at(1),
+        payload={},
+        producer="ledger-service",
+        schema_version=2,
+    )
+
+    assert sent["schema_version"] == 2
