@@ -5,9 +5,17 @@ transaction boundary they all share (``UnitOfWork``) — which also opens
 the three event ports that must be written in the same transaction as the
 change they belong to; those, and the publisher's, are defined with the
 event use cases in ``app.application.ledger.events.ports``.
+
+Reconciliation asks questions that reach across every table of the ledger
+at once, so it has a port of its own (``ReconciliationQueries``): read-only,
+one question at a time, locking nothing.
 """
 
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Protocol, Self
+from uuid import UUID
 
 from app.application.ledger.events.ports import (
     DeferredAccountEvents,
@@ -27,6 +35,7 @@ from app.domain.ledger.journal.repository import (
     PostingOperationRepository,
 )
 from app.domain.ledger.reservations.repository import ReservationRepository
+from app.domain.ledger.value_objects.account_reference import AccountReference
 
 
 class UnitOfWork(Protocol):
@@ -61,4 +70,170 @@ class UnitOfWork(Protocol):
 
     def rollback(self) -> None: ...
 
-__all__ = ["ConcurrentUpdateError", "OperationAlreadyRecordedError", "UnitOfWork"]
+@dataclass(frozen=True, slots=True)
+class ProjectionGap:
+    """One account whose stored projections disagree with what they are the projections of.
+
+    A gap is listed once, with both pairs of numbers; which of them
+    disagrees is for the reconciliation to say.
+    """
+
+    account: AccountReference
+    #: The stored ``balance``, and the net of the account's journal lines.
+    balance: int
+    per_journal: int
+    #: The stored ``reserved``, and the sum of the account's ACTIVE holds.
+    reserved: int
+    per_reservations: int
+    min_balance: int
+
+
+@dataclass(frozen=True, slots=True)
+class UnbalancedEntry:
+    """One journal entry whose debits and credits do not add up to the same amount."""
+
+    entry_id: UUID
+    operation_id: str
+    debits: int
+    credits: int
+
+
+@dataclass(frozen=True, slots=True)
+class OperationLinkGaps:
+    """Journal entries and posting operations that do not belong to each other.
+
+    An entry is written with its operation record, in one transaction: the
+    record says which entry the operation posted, and the entry says which
+    operation posted it. Anything else means an operation was recorded
+    twice, or its entry stands alone.
+    """
+
+    entries_without_operation: tuple[UUID, ...]
+    operations_pointing_elsewhere: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ProvisioningGaps:
+    """Bank accounts and the ledger's announcements of them that do not match.
+
+    Each bank account the ledger holds is announced exactly once as
+    ``ledger.account.provisioned``: that is how Account Service learns its
+    account can be posted to.
+    """
+
+    held_not_announced: tuple[UUID, ...]
+    announced_not_held: tuple[UUID, ...]
+    announced_more_than_once: tuple[UUID, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class TrialGap:
+    """A currency in which the ledger's accounts do not add up to zero.
+
+    A debit-normal balance is what the ledger holds or is owed, a
+    credit-normal one what it owes or has earned: the two sides must cancel
+    out. This is the accounting equation, checked on the stored balances.
+    """
+
+    currency: str
+    difference: int
+
+
+@dataclass(frozen=True, slots=True)
+class Backlogs:
+    """What waits to be delivered or applied, and since when."""
+
+    outbox_pending: int
+    outbox_pending_since: datetime | None
+    outbox_abandoned: int
+    #: By why the messages were given up on.
+    dead_letters_waiting: Mapping[str, int]
+    dead_letters_waiting_since: datetime | None
+    deferred_waiting: int
+    deferred_waiting_since: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class InTransit:
+    """Money sent out through a payment rail and not settled by it yet.
+
+    Nothing in the ledger settles it: the rail is not integrated. The
+    amount is what a settlement report from the rail will be held against.
+    """
+
+    balance: int
+    #: External transfers posted, all of them: nothing marks one as settled.
+    transfers: int
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerCounts:
+    """How much of everything the ledger holds: the size of what was reconciled."""
+
+    accounts: int
+    journal_entries: int
+    journal_lines: int
+    #: By outcome: ``POSTED``, or the reason it was refused.
+    posting_operations: Mapping[str, int]
+    #: By status.
+    reservations: Mapping[str, int]
+    dead_letters_replayed: int
+    outbox_published_after_retry: int
+
+
+class ReconciliationQueries(Protocol):
+    """What reconciliation asks of the ledger's records.
+
+    Every question is read-only and takes no lock: reconciliation must
+    never hold a posting up, and never changes anything it looks at. Each
+    question is one statement, so no answer mixes what was true before a
+    change with what was true after it.
+    """
+
+    def projection_gaps(self) -> tuple[ProjectionGap, ...]:
+        """Every account whose stored ``balance`` or ``reserved`` disagrees with
+        its source, with both pairs of numbers.
+
+        The floor is not asked about here: a row whose own numbers put it
+        below its floor cannot be stored, so wherever the sources put an
+        account below its floor its projections disagree too — and the
+        reconciliation judges the floor from the numbers this returns.
+        """
+        ...
+
+    def unbalanced_entries(self) -> tuple[UnbalancedEntry, ...]:
+        """Every entry whose lines do not balance, entry without lines included."""
+        ...
+
+    def operation_link_gaps(self) -> OperationLinkGaps: ...
+
+    def reservations_without_trace(self) -> tuple[UUID, ...]:
+        """Holds whose audit trail does not end where the hold is."""
+
+    def provisioning_gaps(self) -> ProvisioningGaps: ...
+
+    def trial_balance(self) -> tuple[TrialGap, ...]:
+        """The currencies in which the stored balances do not cancel out."""
+        ...
+
+    def backlogs(self) -> Backlogs: ...
+
+    def in_transit(self) -> InTransit: ...
+
+    def counts(self) -> LedgerCounts: ...
+
+
+__all__ = [
+    "Backlogs",
+    "ConcurrentUpdateError",
+    "InTransit",
+    "LedgerCounts",
+    "OperationAlreadyRecordedError",
+    "OperationLinkGaps",
+    "ProjectionGap",
+    "ProvisioningGaps",
+    "ReconciliationQueries",
+    "TrialGap",
+    "UnitOfWork",
+    "UnbalancedEntry",
+]

@@ -1,17 +1,23 @@
 """SQL expressions the repositories share: how journal lines are read.
 
 Internal to the ``repositories`` package: its modules import them, nothing
-else does.
+else does. Two queries live here because two readers must agree on them
+exactly: what an account's balance is as the journal alone says it is, and
+what its reserved amount is as its holds alone say it is. The repositories
+rebuild the projections from them, and reconciliation compares the
+projections with them.
 """
 
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, and_, case, or_
+from sqlalchemy import BigInteger, ColumnElement, and_, case, func, or_, select
 
 from app.domain.ledger.journal.statement import StatementKey
+from app.domain.ledger.reservations.reservation import ReservationStatus
 from app.infrastructure.db.models.account import LedgerAccountModel
 from app.infrastructure.db.models.journal import JournalLineModel
+from app.infrastructure.db.models.reservation import ReservationModel
 
 
 def _signed_amount():
@@ -28,6 +34,41 @@ def _signed_amount():
             JournalLineModel.amount,
         ),
         else_=-JournalLineModel.amount,
+    )
+
+
+def _net_per_account():
+    """Every account that has lines, with what they add up to.
+
+    A subquery: ``(account_reference, net)``. An account without lines is
+    absent, and reads as a net of zero.
+    """
+    return (
+        select(
+            JournalLineModel.account_reference.label("account_reference"),
+            func.sum(_signed_amount()).cast(BigInteger).label("net"),
+        )
+        .join(
+            LedgerAccountModel,
+            LedgerAccountModel.reference == JournalLineModel.account_reference,
+        )
+        .group_by(JournalLineModel.account_reference)
+    )
+
+
+def _held_per_account():
+    """Every account with ACTIVE holds, with what they add up to.
+
+    A subquery: ``(account_reference, held)``. An account without ACTIVE
+    holds is absent, and reads as holding nothing.
+    """
+    return (
+        select(
+            ReservationModel.account_reference.label("account_reference"),
+            func.sum(ReservationModel.amount).cast(BigInteger).label("held"),
+        )
+        .where(ReservationModel.status == ReservationStatus.ACTIVE.value)
+        .group_by(ReservationModel.account_reference)
     )
 
 

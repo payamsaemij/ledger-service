@@ -3,7 +3,7 @@
 from collections.abc import Collection
 from uuid import UUID
 
-from sqlalchemy import BigInteger, func, select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -15,8 +15,7 @@ from app.infrastructure.db.mappers.account import (
     account_values,
 )
 from app.infrastructure.db.models.account import LedgerAccountModel
-from app.infrastructure.db.models.journal import JournalLineModel
-from app.infrastructure.db.repositories.sql import _signed_amount
+from app.infrastructure.db.repositories.sql import _net_per_account
 
 
 class SqlAlchemyLedgerAccountRepository:
@@ -111,15 +110,11 @@ class SqlAlchemyLedgerAccountRepository:
         model.status_changed_at = account.status_changed_at
 
     def journal_balances(self) -> dict[AccountReference, int]:
+        net = _net_per_account().subquery()
         totals = self._session.execute(
             select(
                 LedgerAccountModel.reference,
-                func.coalesce(func.sum(_signed_amount()).cast(BigInteger), 0),
-            )
-            .outerjoin(
-                JournalLineModel,
-                JournalLineModel.account_reference == LedgerAccountModel.reference,
-            )
-            .group_by(LedgerAccountModel.reference)
+                func.coalesce(net.c.net, 0),
+            ).outerjoin(net, net.c.account_reference == LedgerAccountModel.reference)
         )
         return {AccountReference(reference): int(total) for reference, total in totals}
