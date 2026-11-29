@@ -5,6 +5,14 @@ on:
     branches: ["**"]
   pull_request:
 
+# The ledger refuses to start without its calling services, so every job that
+# builds the application needs them: the tests, and the image's import check.
+# This credential exists in no deployment; the suites give the application
+# test credentials of their own.
+env:
+  SERVICE_TOKENS: >-
+    {"ci-back-office": {"token": "ci-only-ledger-service-token-0123456789abcdef", "scopes": ["accounts:read", "operations:read", "transfers:write", "loans:write", "reservations:read", "reservations:write", "corrections:write", "reconciliation:read", "reconciliation:rebuild", "events:manage", "metrics:read"]}}
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -72,10 +80,6 @@ jobs:
       LEDGER_DB_NAME: ledger_db
       LEDGER_DB_USER: ledger_user
       LEDGER_DB_PASSWORD: ci-password
-      # A credential that exists in no deployment; the suites give the
-      # application test credentials of their own.
-      SERVICE_TOKENS: >-
-        {"ci-back-office": {"token": "ci-only-ledger-service-token-0123456789abcdef", "scopes": ["accounts:read", "operations:read", "transfers:write", "loans:write", "reservations:read", "reservations:write", "corrections:write", "reconciliation:read", "reconciliation:rebuild", "events:manage", "metrics:read"]}}
       KAFKA_BOOTSTRAP_SERVERS: 127.0.0.1:9092
     steps:
       - uses: actions/checkout@v4
@@ -133,9 +137,11 @@ jobs:
       # import. Nothing is connected to here; the settings come from the
       # environment, as they do in a deployment.
       - name: The image's code imports
+        env:
+          SERVICE_TOKENS: ${{ env.SERVICE_TOKENS }}
         run: >
           docker run --rm
-          -e SERVICE_TOKENS='${{ env.SERVICE_TOKENS }}'
+          -e SERVICE_TOKENS
           -e LEDGER_DB_PASSWORD=not-connected-to-anything
           --entrypoint python ledger-service:ci
           -c "import app.main; print('the image imports')"
