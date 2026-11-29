@@ -1,19 +1,22 @@
 """Presentation dependencies: database access, unit of work, service auth.
 
 Authentication here is service-to-service: the ledger's API is called by
-other services, never by customers, and a caller proves what it is with
-the shared ``X-Service-Token``. Possession of the token is necessary for
-every business endpoint; the health probes stay open (the platform's
-health checks carry no credentials).
+other services, never by customers, and a caller proves what it is with its
+own ``X-Service-Token`` — which also says which service it is.
+Authorization is a separate question, asked per endpoint: a service may do
+only what its scopes allow (``app.application.ledger.authorization``). The
+health probes stay open (the platform's health checks carry no
+credentials).
 """
 
 import secrets
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 
 from fastapi import Depends, HTTPException, Request, Security, status
 from fastapi.security import APIKeyHeader
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.application.ledger.authorization import Scope, Service
 from app.application.ledger.maintenance.reconcile import ReconciliationState
 from app.application.ledger.ports import UnitOfWork
 from app.domain.ledger import AccountReference, JournalLine, Money, OperationId
@@ -26,8 +29,16 @@ from app.presentation.schemas.journal import JournalLineRequest
 _service_token = APIKeyHeader(
     name="X-Service-Token",
     auto_error=False,  # answered below with one fixed detail, whatever is wrong
-    description="Shared secret of the platform's services.",
+    scheme_name="ServiceToken",
+    description="The calling service's own secret, as configured in SERVICE_TOKENS.",
 )
+
+#: What every protected endpoint may answer besides what it is for; routers
+#: add these to their operations, so the contract documents them.
+ACCESS_REFUSALS = {
+    401: {"description": "No X-Service-Token, a wrong one, or one the ledger does not know."},
+    403: {"description": "The calling service is known, and is not allowed to do this."},
+}
 
 
 def get_settings(request: Request) -> Settings:
@@ -57,22 +68,55 @@ def get_uow(request: Request) -> UnitOfWork:
     return SqlAlchemyUnitOfWork(request.app.state.session_factory)
 
 
-def require_service_token(
+def authenticate_service(
     x_service_token: str | None = Security(_service_token),
     settings: Settings = Depends(get_settings),
-) -> None:
-    """Refuse the request unless it carries the shared service token.
+) -> Service:
+    """Which service is calling: the one whose secret the request carries.
 
-    The comparison runs in constant time, and the answer is the same
-    whether the token is missing or merely wrong: a caller learns nothing
-    about the secret from the response. The token itself is never logged.
+    The presented token is compared with every service's secret, whichever
+    it matches and whether it matches at all, and each comparison runs in
+    constant time: how long this takes says nothing about the secrets. The
+    answer is the same whether the header is missing, wrong, or names no
+    service the ledger knows. Secrets are unique to a service (the settings
+    insist), so exactly one can match; none is ever logged.
     """
-    if x_service_token is None or not secrets.compare_digest(
-        x_service_token.encode("utf-8"), settings.service_token.encode("utf-8")
-    ):
+    presented = b"" if x_service_token is None else x_service_token.encode("utf-8")
+    known = [
+        name
+        for name, credential in settings.services.items()
+        if secrets.compare_digest(presented, credential.token.get_secret_value().encode("utf-8"))
+    ]
+    if len(known) != 1:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="invalid or missing service token",
+        )
+    return Service(name=known[0], scopes=settings.services[known[0]].scopes)
+
+
+def require(*scopes: Scope) -> Callable[..., Service]:
+    """A dependency for an endpoint: the calling service must hold every scope.
+
+    A service without one of them is refused with ``403``. It is who it says
+    it is — and may not do this.
+    """
+
+    def allowed(service: Service = Depends(authenticate_service)) -> Service:
+        refuse_unless(service, *scopes)
+        return service
+
+    return allowed
+
+
+def refuse_unless(service: Service, *scopes: Scope) -> None:
+    """``403`` unless ``service`` holds every one of ``scopes``; for endpoints
+    whose scope depends on the request (which kind of operation is posted)."""
+    missing = service.lacks(*scopes)
+    if missing:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"{service.name} may not do this: it lacks {', '.join(scope.value for scope in missing)}",
         )
 
 

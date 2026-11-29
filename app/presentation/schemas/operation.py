@@ -117,17 +117,18 @@ OperationPostRequest = Annotated[
 
 
 class _CorrectionRequest(BaseModel):
-    """What a reversal and an adjustment both carry: their own key, a reason, a requester."""
+    """What a reversal and an adjustment both carry: their own key and a reason."""
 
     operation_id: str = Field(pattern=OPERATION_ID_PATTERN, description=_IDEMPOTENCY_KEY)
     reason: str = Field(min_length=1, max_length=500, description="Why the entry is corrected.")
-    requested_by: str = Field(
-        min_length=1, max_length=128, description="Who asked for the correction."
-    )
 
 
 class OperationReverseRequest(_CorrectionRequest):
-    """A request to undo, in full, the entry posted under the operation in the path."""
+    """A request to undo, in full, the entry posted under the operation in the path.
+
+    It does not say who asks: the ledger records the service the request was
+    authenticated as.
+    """
 
 
 class OperationAdjustRequest(_CorrectionRequest):

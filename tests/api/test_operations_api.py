@@ -398,7 +398,7 @@ class TestSendingTheSameRequestAgain:
         posted = _posted(client)
         reversal = client.post(
             f"{OPERATIONS}/{OPERATION}/reverse",
-            json={"operation_id": "transfer-42:reverse", "reason": "sent twice", "requested_by": "transfer-service"},
+            json={"operation_id": "transfer-42:reverse", "reason": "sent twice"},
             headers=AUTH,
         )
         assert reversal.json()["result"] == "POSTED"

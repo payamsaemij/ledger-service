@@ -1,8 +1,9 @@
 """The ledger's read API: accounts, balances and statements.
 
-Internal service API: every endpoint here requires the shared service
-token (see ``app.presentation.deps.require_service_token``). These are
-queries other services and operators read; nothing in this router writes.
+Internal service API: every endpoint here is for services that hold
+``accounts:read`` (see ``app.presentation.deps.require``). These are
+queries other services give their customers and each other; nothing in
+this router writes.
 """
 
 from fastapi import APIRouter, Depends, Query
@@ -16,9 +17,11 @@ from app.application.ledger.queries.get_statement import (
     GetStatementHandler,
 )
 from app.presentation.deps import (
+    ACCESS_REFUSALS,
+    Scope,
     get_uow,
     parse_account_reference,
-    require_service_token,
+    require,
 )
 from app.presentation.schemas.account import (
     AccountRead,
@@ -28,10 +31,12 @@ from app.presentation.schemas.account import (
     to_account_read,
 )
 
+#: Any service of the platform may read; nothing here writes.
 router = APIRouter(
     prefix="/accounts",
     tags=["accounts"],
-    dependencies=[Depends(require_service_token)],
+    responses=ACCESS_REFUSALS,
+    dependencies=[Depends(require(Scope.ACCOUNTS_READ))],
 )
 
 

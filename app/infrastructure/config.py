@@ -1,17 +1,81 @@
-from typing import Literal
+"""Runtime configuration: every setting the service reads, and the rules each must satisfy."""
 
-from pydantic import Field, field_validator, model_validator
+import json
+import re
+from typing import Annotated, Literal
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    SecretStr,
+    StringConstraints,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-SERVICE_TOKEN_MIN_LENGTH = 32
-SERVICE_TOKEN_BLACKLIST = frozenset(
-    {
-        "changeme-use-a-long-random-service-token",
-        "changeme",
-        "secret",
-        "your-256-bit-secret",
-    }
-)
+from app.application.ledger.authorization import Scope
+
+#: What a service token looks like. Only letters, digits, ``-`` and ``_``:
+#: such a value is written unchanged wherever it goes — a header, a ``.env``
+#: file, a JSON object — where a space, a quote or a ``#`` would be cut.
+SERVICE_TOKEN_PATTERN = r"[A-Za-z0-9_-]{32,128}"
+#: A deployment that calls itself production owes its services longer secrets.
+PRODUCTION_SERVICE_TOKEN_MIN_LENGTH = 48
+#: Tokens that were printed as examples, and may have been copied as they are.
+SERVICE_TOKEN_BLACKLIST = frozenset({"changeme-use-a-long-random-service-token"})
+
+#: What a service is called in the configuration: lowercase, with ``-``.
+ServiceName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{1,63}$")]
+
+
+class ServiceCredential(BaseModel):
+    """One service's own secret, and what the service may do."""
+
+    model_config = ConfigDict(frozen=True)
+
+    #: A secret, kept out of every repr.
+    token: SecretStr
+    scopes: frozenset[Scope]
+
+    @field_validator("token")
+    @classmethod
+    def _token_is_a_real_secret(cls, token: SecretStr) -> SecretStr:
+        secret = token.get_secret_value()
+        if not re.fullmatch(SERVICE_TOKEN_PATTERN, secret):
+            raise ValueError(
+                "a service token is 32 to 128 characters of letters, digits, '-' and '_';"
+                " generate one with: openssl rand -hex 32"
+            )
+        if secret.lower() in SERVICE_TOKEN_BLACKLIST:
+            raise ValueError("a service token is a publicly known example value; set a real secret")
+        return token
+
+    @field_validator("scopes")
+    @classmethod
+    def _holds_a_scope(cls, scopes: frozenset[Scope]) -> frozenset[Scope]:
+        if not scopes:
+            raise ValueError("a service holds at least one scope")
+        return scopes
+
+
+#: How the calling services are read: one JSON object, service name → credential.
+_SERVICES = TypeAdapter(dict[ServiceName, ServiceCredential])
+
+
+def _described(error: ValidationError) -> str:
+    """What was wrong with which service — never the value that was wrong (it holds secrets)."""
+    return "; ".join(_one_of(issue) for issue in error.errors())
+
+
+def _one_of(issue: dict) -> str:
+    where = [str(part) for part in issue["loc"] if part != "[key]"]  # the service's own name
+    what = issue["msg"].removeprefix("Value error, ")
+    return f"service {'.'.join(where)}: {what}" if where else what
 
 
 class Settings(BaseSettings):
@@ -22,6 +86,10 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        # What was given is not repeated in an error: SERVICE_TOKENS is
+        # among it, and a database password. The error names the setting and
+        # the rule it broke, which is all an operator needs.
+        hide_input_in_errors=True,
     )
 
     # --- Application metadata ---
@@ -73,27 +141,63 @@ class Settings(BaseSettings):
     reservation_sweep_enabled: bool = True
     reservation_sweep_interval_seconds: float = Field(default=30.0, gt=0)
 
-    # --- Service-to-service authentication (v1 shared token) ---
-    # Presented by internal callers (Transfer) as the X-Service-Token
-    # header; must match Transfer's LEDGER_SERVICE_TOKEN.
-    service_token: str
+    # --- Service-to-service authentication and authorization ---
+    # Each service that calls the ledger has a secret of its own, sent as the
+    # X-Service-Token header, and a set of scopes saying what it may do.
+    # SERVICE_TOKENS is one JSON object on a single line, not wrapped in
+    # quotes (see .env.example):
+    #   {"transfer-service": {"token": "<secret>", "scopes":
+    #    ["accounts:read", "transfers:write"]}, ...}
+    # The secret says which service is calling; the scopes say what it may do,
+    # and a valid secret alone authorizes nothing. A service named in the
+    # environment and in the .env file twice is the one the environment
+    # describes.
+    #: The raw JSON: kept as it came, so that the environment's value replaces
+    #: the file's instead of being merged into it. In no repr, in no dump.
+    service_tokens: str = Field(repr=False, exclude=True)
 
-    @field_validator("service_token")
-    @classmethod
-    def _service_token_strong_enough(cls, value: str) -> str:
-        if len(value) < SERVICE_TOKEN_MIN_LENGTH:
-            raise ValueError(
-                f"service_token must be at least {SERVICE_TOKEN_MIN_LENGTH}"
-                " characters long"
-            )
-        if value.lower() in SERVICE_TOKEN_BLACKLIST:
-            raise ValueError(
-                "service_token is a publicly known example value; set a real secret"
-            )
-        return value
+    _services: dict[str, ServiceCredential] = PrivateAttr(init=False)
 
     @model_validator(mode="after")
-    def _reject_debug_in_production(self) -> Settings:
-        if self.environment == "production" and self.debug:
-            raise ValueError("debug=True is rejected in production mode")
+    def _the_services_are_read(self) -> Settings:
+        try:
+            raw = json.loads(self.service_tokens)
+        except ValueError as error:
+            raise ValueError(
+                "SERVICE_TOKENS is not JSON: it must be one JSON object, written on a single"
+                " line and not wrapped in quotes"
+            ) from error
+        try:
+            services = _SERVICES.validate_python(raw)
+        except ValidationError as error:
+            # The refused value is not repeated: it holds every secret.
+            raise ValueError(_described(error)) from None
+        if not services:
+            raise ValueError("SERVICE_TOKENS names at least one calling service")
+        holder_of: dict[str, str] = {}
+        for name, credential in services.items():
+            secret = credential.token.get_secret_value()
+            if secret in holder_of:
+                # Which service is calling could not be told from the token.
+                raise ValueError(
+                    f"services {holder_of[secret]!r} and {name!r} share a token:"
+                    " a token names exactly one service"
+                )
+            holder_of[secret] = name
+        if self.environment == "production":
+            if self.debug:
+                raise ValueError("debug=True is rejected in production mode")
+            for name, credential in services.items():
+                length = len(credential.token.get_secret_value())
+                if length < PRODUCTION_SERVICE_TOKEN_MIN_LENGTH:
+                    raise ValueError(
+                        f"the token of service {name!r} is {length} characters long;"
+                        f" production wants at least {PRODUCTION_SERVICE_TOKEN_MIN_LENGTH}"
+                    )
+        self._services = services
         return self
+
+    @property
+    def services(self) -> dict[str, ServiceCredential]:
+        """The services that may call the ledger, each with its secret and its scopes."""
+        return self._services

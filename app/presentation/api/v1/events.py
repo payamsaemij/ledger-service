@@ -1,7 +1,8 @@
 """The event-delivery API: what was given up on, and the way back.
 
-Internal service API: every endpoint requires the shared service token
-(see ``app.presentation.deps.require_service_token``).
+Internal service API: every endpoint here is for services that hold
+``events:manage`` — an operator's scope, handed to few (see
+``app.presentation.deps.require``).
 
 Two things can stop an event at the ledger's boundary. An event the ledger
 recorded that the broker will never take is ABANDONED, and a message the
@@ -26,9 +27,11 @@ from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 from app.infrastructure.events import LEDGER_EVENTS_TOPIC
 from app.infrastructure.events.broker import KafkaEventBroker
 from app.presentation.deps import (
+    ACCESS_REFUSALS,
+    Scope,
     get_session_factory,
     get_settings,
-    require_service_token,
+    require,
 )
 from app.presentation.schemas.events import (
     AbandonedEventRead,
@@ -39,7 +42,12 @@ from app.presentation.schemas.events import (
     to_dead_letter_read,
 )
 
-router = APIRouter(prefix="/events", tags=["events"], dependencies=[Depends(require_service_token)])
+router = APIRouter(
+    prefix="/events",
+    tags=["events"],
+    responses=ACCESS_REFUSALS,
+    dependencies=[Depends(require(Scope.EVENTS_MANAGE))],
+)
 
 
 @router.get("/dead-letters", response_model=list[DeadLetterRead])
