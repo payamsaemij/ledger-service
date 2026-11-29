@@ -7,11 +7,20 @@ never crashes the process; it only delays the events. What the delivery
 does with a message — handle it, retry it, dead-letter it — is
 ``delivery``'s business. ``connect`` builds the consumer, and tests inject
 one that returns a fake.
+
+The thread also measures its own lag — how many messages the topic holds
+that its group has not committed past — after a poll, every
+``lag_sample_seconds``. It is the only place that can: the Kafka client is
+not used from any other thread. ``lag`` is the last measurement, for the
+metrics.
 """
 
 import logging
 import threading
+import time
 from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from kafka import KafkaConsumer
@@ -30,6 +39,43 @@ logger = logging.getLogger(__name__)
 
 _POLL_IDLE_MILLISECONDS = 1000
 _POLL_BATCH = 100
+
+#: How often the thread measures how far behind the end of its topic it is.
+LAG_SAMPLE_SECONDS = 30.0
+
+
+@dataclass(frozen=True, slots=True)
+class LagSample:
+    """How far behind the consumer was, and when that was measured."""
+
+    #: Messages on its partitions that its group has not reached.
+    messages: int
+    sampled_at: datetime
+
+
+def behind_the_end(consumer: KafkaConsumer) -> int | None:
+    """How many messages the consumer's group has not committed past.
+
+    The end offset of each partition less the offset the group committed:
+    the one a restarted consumer resumes from, so the lag is exactly what
+    would be delivered again if the service died now. A partition the group
+    never committed on counts from its beginning — where this consumer is
+    configured to start one (``auto_offset_reset='earliest'``).
+
+    ``None`` while the consumer holds no partition (a group that is still
+    joining, or rebalancing): nothing can be said about its lag then, and
+    the last measurement stands.
+    """
+    partitions = consumer.assignment()
+    if not partitions:
+        return None
+    behind = 0
+    for partition, end in consumer.end_offsets(partitions).items():
+        committed = consumer.committed(partition)
+        if committed is None:
+            committed = consumer.beginning_offsets([partition])[partition]
+        behind += int(end) - int(committed)
+    return behind
 
 
 class EventConsumerThread(threading.Thread):
@@ -57,6 +103,8 @@ class EventConsumerThread(threading.Thread):
         max_backoff_seconds: float = 30.0,
         retry_backoff_seconds: float = BACKOFF_SECONDS,
         retry_max_backoff_seconds: float = MAX_BACKOFF_SECONDS,
+        lag_sample_seconds: float = LAG_SAMPLE_SECONDS,
+        measure_lag: Callable[[Consumer], int | None] | None = None,
         connect: Callable[[], Consumer] | None = None,
     ) -> None:
         super().__init__(name=f"events-consumer-{group_id}", daemon=True)
@@ -67,6 +115,12 @@ class EventConsumerThread(threading.Thread):
         self._base_backoff = base_backoff_seconds
         self._max_backoff = max_backoff_seconds
         self._stop_event = threading.Event()
+        #: ``None`` when there is nothing to measure with (the tests): then
+        #: the lag is never known.
+        self._measure_lag = measure_lag
+        self._lag_sample_seconds = lag_sample_seconds
+        self._lag: LagSample | None = None
+        self._next_lag_sample = 0.0  # the monotonic time of the next measurement: at once
         self._delivery = EventDelivery(
             handler,
             handler_name=handler_name,
@@ -77,6 +131,11 @@ class EventConsumerThread(threading.Thread):
             pause=self._stop_event.wait,
         )
         self._connect = connect or self._kafka_consumer
+
+    @property
+    def lag(self) -> LagSample | None:
+        """The last measurement of how far behind the topic the consumer is."""
+        return self._lag
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -120,6 +179,9 @@ class EventConsumerThread(threading.Thread):
             # Manual poll (not the blocking iterator) so an idle topic never
             # forces a reconnect or a group rejoin.
             records = consumer.poll(timeout_ms=_POLL_IDLE_MILLISECONDS, max_records=_POLL_BATCH)
+            # After the poll: a consumer that has just joined only then holds
+            # its partitions, and nothing of what it fetched is handled yet.
+            self._measure_lag_if_due(consumer)
             retrying = False
             for messages in records.values():
                 for message in messages:
@@ -130,6 +192,25 @@ class EventConsumerThread(threading.Thread):
                         break
                 if retrying:
                     break
+
+    def _measure_lag_if_due(self, consumer: Consumer) -> None:
+        """Measure the lag when its time has come; a measurement that fails costs nothing."""
+        if self._measure_lag is None:
+            return
+        now = time.monotonic()
+        if now < self._next_lag_sample:
+            return
+        try:
+            behind = self._measure_lag(consumer)
+        except Exception as error:  # noqa: BLE001 - knowing the lag must never cost a message
+            logger.debug("the consumer's lag could not be measured (%s)", error)
+            # Nothing was learned: wait out the interval before asking again.
+            self._next_lag_sample = now + self._lag_sample_seconds
+            return
+        if behind is None:
+            return  # no partition yet: looked for again on the next round
+        self._next_lag_sample = now + self._lag_sample_seconds
+        self._lag = LagSample(messages=behind, sampled_at=datetime.now(UTC))
 
     def _kafka_consumer(self) -> Consumer:
         return KafkaConsumer(

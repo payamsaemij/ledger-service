@@ -30,7 +30,7 @@ from app.infrastructure.events import (
     LEDGER_EVENTS_TOPIC,
 )
 from app.infrastructure.events.broker import KafkaEventBroker
-from app.infrastructure.events.consumer import EventConsumerThread
+from app.infrastructure.events.consumer import EventConsumerThread, LagSample, behind_the_end
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +51,11 @@ class EventsRuntime:
         self._publisher_task = publisher_task
         self._consumer = consumer
         self._broker = broker
+
+    @property
+    def lag(self) -> LagSample | None:
+        """The consumer's last measurement of how far behind its topic it is."""
+        return self._consumer.lag
 
     async def stop(self) -> None:
         """Stop both workers, letting what they have in flight finish.
@@ -98,6 +103,7 @@ def start_events_runtime(settings: Settings, session_factory: sessionmaker[Sessi
         dead_letters=SqlAlchemyDeadLetterStore(session_factory),
         max_attempts=settings.event_delivery_attempts,
         retry_backoff_seconds=settings.event_retry_backoff_seconds,
+        measure_lag=behind_the_end,
     )
     consumer.start()
     logger.info(
