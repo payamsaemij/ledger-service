@@ -12,8 +12,9 @@ from collections.abc import Generator
 
 from fastapi import Depends, HTTPException, Request, Security, status
 from fastapi.security import APIKeyHeader
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
+from app.application.ledger.maintenance.reconcile import ReconciliationState
 from app.application.ledger.ports import UnitOfWork
 from app.domain.ledger import AccountReference, JournalLine, Money, OperationId
 from app.domain.ledger.value_objects.currency import Currency
@@ -39,6 +40,16 @@ def get_session(request: Request) -> Generator[Session]:
         yield session
     finally:
         session.close()
+
+
+def get_session_factory(request: Request) -> sessionmaker[Session]:
+    """The application's session factory, for what runs in transactions of its own."""
+    return request.app.state.session_factory
+
+
+def get_reconciliation_state(request: Request) -> ReconciliationState:
+    """What the service remembers of reconciliation: its last report."""
+    return request.app.state.reconciliation
 
 
 def get_uow(request: Request) -> UnitOfWork:

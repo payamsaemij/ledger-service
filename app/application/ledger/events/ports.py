@@ -95,6 +95,21 @@ class DeferredAccountEvents(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
+class AbandonedOutboxEvent:
+    """An outbox row the publisher set aside, as an operator finds it."""
+
+    event_id: UUID
+    event_type: str
+    aggregate_id: UUID
+    payload: Mapping[str, object]
+    created_at: datetime
+    publish_attempts: int
+    abandoned_at: datetime
+    #: Why the publisher gave up on it.
+    last_error: str
+
+
+@dataclass(frozen=True, slots=True)
 class PendingOutboxEvent:
     """An unpublished outbox row, as the background publisher sees it."""
 
@@ -133,6 +148,10 @@ class EventOutbox(Protocol):
 
     def requeue_abandoned(self) -> int:
         """Every abandoned row back to waiting; returns how many there were."""
+        ...
+
+    def abandoned(self) -> tuple[AbandonedOutboxEvent, ...]:
+        """What the publisher set aside, oldest first — for an operator to look at."""
         ...
 
 
@@ -193,11 +212,18 @@ class DeadLetterRecorder(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class KeptDeadLetter:
-    """A dead letter as the replay finds it: kept, and not applied yet."""
+    """A dead letter as the replay and an operator find it: kept, and not applied yet."""
 
     dead_letter_id: UUID
     event_id: UUID | None
     event_type: str | None
+    schema_version: int | None
+    #: The handler that gave up on it, and where the message came from.
+    handler_name: str
+    topic: str
+    partition: int
+    offset: int
+    #: The message as it arrived.
     value: str
     failure: Failure
     reason: str
@@ -221,6 +247,7 @@ class DeadLetterStore(DeadLetterRecorder, Protocol):
         """A replay failed: the message goes on waiting, with why."""
 
 __all__ = [
+    "AbandonedOutboxEvent",
     "DeadLetter",
     "DeadLetterRecorder",
     "DeadLetterStore",
