@@ -1,0 +1,141 @@
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Lint
+        run: uv run ruff check .
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: ledger_user
+          POSTGRES_PASSWORD: ci-password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ledger_user -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      # A one-node Kafka (KRaft), configured as banking-infra runs it, so the
+      # tests that exercise the Kafka adapters run here instead of skipping.
+      kafka:
+        image: apache/kafka:3.9.0
+        ports:
+          - 9092:9092
+        env:
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+          KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+          KAFKA_NUM_PARTITIONS: 1
+          KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+        options: >-
+          --health-cmd "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server 127.0.0.1:9092"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 12
+          --health-start-period 30s
+    env:
+      LEDGER_DB_HOST: 127.0.0.1
+      LEDGER_DB_PORT: "5432"
+      LEDGER_DB_NAME: ledger_db
+      LEDGER_DB_USER: ledger_user
+      LEDGER_DB_PASSWORD: ci-password
+      # A credential that exists in no deployment; the suites give the
+      # application test credentials of their own.
+      SERVICE_TOKENS: >-
+        {"ci-back-office": {"token": "ci-only-ledger-service-token-0123456789abcdef", "scopes": ["accounts:read", "operations:read", "transfers:write", "loans:write", "reservations:read", "reservations:write", "corrections:write", "reconciliation:read", "reconciliation:rebuild", "events:manage", "metrics:read"]}}
+      KAFKA_BOOTSTRAP_SERVERS: 127.0.0.1:9092
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Create database for the migration check
+        run: >
+          PGPASSWORD=ci-password psql -h 127.0.0.1 -U ledger_user -d postgres
+          -c 'CREATE DATABASE ledger_db OWNER ledger_user;'
+
+      - name: Apply migrations
+        run: uv run alembic upgrade head
+
+      - name: Models and migrations agree
+        run: uv run alembic check
+
+      - name: Published contracts match the service
+        run: |
+          uv run python -m tests.support.contracts
+          git diff --exit-code --stat -- tests/support/contracts
+
+      # The documented default invocation (README: `uv run pytest`) is exactly
+      # what CI verifies: unit + integration + api collected in ONE process,
+      # each suite on a scratch database of its own.
+      - name: Tests (unit + integration + api)
+        run: uv run pytest -q
+
+      - name: The Kafka adapters were tested against the broker, not skipped
+        run: |
+          uv run pytest -q -rs tests/integration/test_events_real_broker.py | tee broker-tests.log
+          ! grep -q -i "skipped" broker-tests.log
+
+  docker-build:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: ledger-service:ci
+
+      # What a missing file in the image looks like: the code does not even
+      # import. Nothing is connected to here; the settings come from the
+      # environment, as they do in a deployment.
+      - name: The image's code imports
+        run: >
+          docker run --rm
+          -e SERVICE_TOKENS='${{ env.SERVICE_TOKENS }}'
+          -e LEDGER_DB_PASSWORD=not-connected-to-anything
+          --entrypoint python ledger-service:ci
+          -c "import app.main; print('the image imports')"
