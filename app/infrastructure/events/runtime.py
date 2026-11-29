@@ -9,7 +9,7 @@ The consumer keeps what it gives up on in ``dead_letter_events``, in the
 ledger's own database, and retries a failing event as many times and as
 patiently as ``EVENT_DELIVERY_ATTEMPTS`` and ``EVENT_RETRY_BACKOFF_SECONDS``
 say. The dead letters wait there for a replay
-(``ReplayDeadLettersHandler``); nothing is exposed over the API yet.
+(``ReplayDeadLettersHandler``), asked for over ``/api/v1/events``.
 """
 
 import asyncio
