@@ -1,0 +1,2464 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "ledger-service",
+    "description": "Authoritative financial record of the banking system: double-entry journal, ledger accounts, balances, reservations (holds), idempotent postings, reversals and reconciliation.",
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/health/live": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Liveness",
+        "description": "Liveness: is the process itself up? Never checks dependencies.",
+        "operationId": "liveness_health_live_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object",
+                  "title": "Response Liveness Health Live Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health/ready": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Readiness",
+        "description": "Readiness: can this instance serve traffic (database reachable)?",
+        "operationId": "readiness_health_ready_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/health/live": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Liveness",
+        "description": "Liveness: is the process itself up? Never checks dependencies.",
+        "operationId": "liveness_api_v1_health_live_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object",
+                  "title": "Response Liveness Api V1 Health Live Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/health/ready": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Readiness",
+        "description": "Readiness: can this instance serve traffic (database reachable)?",
+        "operationId": "readiness_api_v1_health_ready_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/accounts/{account_reference}": {
+      "get": {
+        "tags": [
+          "accounts"
+        ],
+        "summary": "Get Account",
+        "description": "One account: its control account, its balance, its status.",
+        "operationId": "get_account_api_v1_accounts__account_reference__get",
+        "security": [
+          {
+            "ServiceToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "account_reference",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Account Reference"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountRead"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No X-Service-Token, a wrong one, or one the ledger does not know."
+          },
+          "403": {
+            "description": "The calling service is known, and is not allowed to do this."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/accounts/{account_reference}/balance": {
+      "get": {
+        "tags": [
+          "accounts"
+        ],
+        "summary": "Get Balance",
+        "description": "An account's balance, what holds keep, and its available balance.",
+        "operationId": "get_balance_api_v1_accounts__account_reference__balance_get",
+        "security": [
+          {
+            "ServiceToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "account_reference",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Account Reference"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BalanceRead"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No X-Service-Token, a wrong one, or one the ledger does not know."
+          },
+          "403": {
+            "description": "The calling service is known, and is not allowed to do this."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/accounts/{account_reference}/statement": {
+      "get": {
+        "tags": [
+          "accounts"
+        ],
+        "summary": "Get Statement",
+        "description": "One page of an account's statement, newest first.\n\nFollow ``next_cursor`` to read further back. A cursor stays valid while\nnew postings arrive: every line is shown exactly once across pages.",
+        "operationId": "get_statement_api_v1_accounts__account_reference__statement_get",
+        "security": [
+          {
+            "ServiceToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "account_reference",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Account Reference"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "description": "Lines per page.",
+              "default": 20,
+              "title": "Limit"
+            },
+            "description": "Lines per page."
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The ``next_cursor`` of the page before this one.",
+              "title": "Cursor"
+            },
+            "description": "The ``next_cursor`` of the page before this one."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatementPageRead"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No X-Service-Token, a wrong one, or one the ledger does not know."
+          },
+          "403": {
+            "description": "The calling service is known, and is not allowed to do this."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/reservations": {
+      "post": {
+        "tags": [
+          "reservations"
+        ],
+        "summary": "Place Reservation",
+        "description": "Hold ``amount`` of the account until ``expires_at``.\n\n``201`` for a new hold. A request repeated with the same\n``operation_id`` answers ``200`` with the hold it placed, whatever\nstate that hold is in now.",
+        "operationId": "place_reservation_api_v1_reservations_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReservationCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReservationRead"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No X-Service-Token, a wrong one, or one the ledger does not know."
+          },
+          "403": {
+            "description": "The calling service is known, and is not allowed to do this."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ServiceToken": []
+          }
+        ]
+      }
+    },
+    "/api/v1/reservations/{reservation_id}": {
+      "get": {
+        "tags": [
+          "reservations"
+        ],
+        "summary": "Get Reservation",
+        "description": "One reservation and, if it ended, how.",
+        "operationId": "get_reservation_api_v1_reservations__reservation_id__get",
+        "security": [
+          {
+            "ServiceToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "reservation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Reservation Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReservationRead"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No X-Service-Token, a wrong one, or one the ledger does not know."
+          },
+          "403": {
+            "description": "The calling service is known, and is not allowed to do this."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/reservations/{reservation_id}/capture": {
+      "post": {
+        "tags": [
+          "reservations"
+        ],
+        "summary": "Capture Reservation",
+        "description": "Take held funds by posting one balanced journal entry.\n\n``201`` when the entry was posted. A capture repeated for the same\nreservation answers ``200`` with the first capture's outcome and posts\nnothing again.",
+        "operationId": "capture_reservation_api_v1_reservations__reservation_id__capture_post",
+        "security": [
+          {
+            "ServiceToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "reservation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Reservation Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReservationCaptureRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureRead"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No X-Service-Token, a wrong one, or one the ledger does not know."
+          },
+          "403": {
+            "description": "The calling service is known, and is not allowed to do this."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/reservations/{reservation_id}/release": {
+      "post": {
+        "tags": [
+          "reservations"
+        ],
+        "summary": "Release Reservation",
+        "description": "Lift the hold; nothing moves. Releasing a released hold answers again.",
+        "operationId": "release_reservation_api_v1_reservations__reservation_id__release_post",
+        "security": [
+          {
+            "ServiceToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "reservation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Reservation Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReservationReleaseRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReservationRead"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No X-Service-Token, a wrong one, or one the ledger does not know."
+          },
+          "403": {
+            "description": "The calling service is known, and is not allowed to do this."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/operations": {
+      "post": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Post Operation",
+        "description": "Post one of the bank's operations under your own operation id.\n\nA transfer, a transfer out through a payment rail, a loan paid out or a\nloan paid back — told apart by ``type``, and each kind is its own\nscope: a service posts only the operations it is allowed to post\n(``403`` otherwise, and nothing is recorded). ``200`` with the outcome,\nwhatever it is: ``POSTED`` with the entry, ``DUPLICATE`` when the\noperation id was recorded already (the body is that recorded outcome),\nor a refusal with its reason. Send this again after any answer you did\nnot receive: an operation posts at most once under its id.",
+        "operationId": "post_operation_api_v1_operations_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/TransferRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ExternalTransferRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/LoanDisbursementRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/LoanRepaymentRequest"
+                  }
+                ],
+                "title": "Payload",
+                "discriminator": {
+                  "propertyName": "type",
+                  "mapping": {
+                    "TRANSFER": "#/components/schemas/TransferRequest",
+                    "EXTERNAL_TRANSFER": "#/components/schemas/ExternalTransferRequest",
+                    "LOAN_DISBURSEMENT": "#/components/schemas/LoanDisbursementRequest",
+                    "LOAN_REPAYMENT": "#/components/schemas/LoanRepaymentRequest"
+                  }
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationResultRead"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No X-Service-Token, a wrong one, or one the ledger does not know."
+          },
+          "403": {
+            "description": "The calling service is known, and is not allowed to do this."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ServiceToken": []
+          }
+        ]
+      }
+    },
+    "/api/v1/operations/{operation_id}": {
+      "get": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Get Operation",
+        "description": "What the ledger recorded under an operation id — how an unknown outcome is resolved.\n\n``200`` with the outcome when the operation is recorded: ``DUPLICATE``\nand the entry if it was posted (the word a repeated request gets, for\nthe same reason — it was posted already), or the refusal and its\nreason. ``404`` when nothing is recorded: nothing was posted under this\nid. Asking changes nothing, and says nothing about a request of yours\nthat is still on its way: resolve that by sending it again.",
+        "operationId": "get_operation_api_v1_operations__operation_id__get",
+        "security": [
+          {
+            "ServiceToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "operation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Operation Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationResultRead"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No X-Service-Token, a wrong one, or one the ledger does not know."
+          },
+          "403": {
+            "description": "The calling service is known, and is not allowed to do this."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/operations/{operation_id}/reverse": {
+      "post": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Reverse Operation",
+        "description": "Undo, in full, the entry posted under ``operation_id``.\n\nThe reversal is a new entry that mirrors the original on every line;\nthe original is never touched. A request repeated with the same\n``operation_id`` answers ``DUPLICATE`` with the outcome the first one\nrecorded, and an entry is reversed at most once. It takes\n``corrections:write`` and the scope of the operation's kind, and the\nreversal records the calling service as having asked for it.",
+        "operationId": "reverse_operation_api_v1_operations__operation_id__reverse_post",
+        "security": [
+          {
+            "ServiceToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "operation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Operation Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OperationReverseRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationResultRead"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No X-Service-Token, a wrong one, or one the ledger does not know."
+          },
+          "403": {
+            "description": "The calling service is known, and is not allowed to do this."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/operations/{operation_id}/adjust": {
+      "post": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Adjust Operation",
+        "description": "Correct part of the entry posted under ``operation_id`` with a new entry.\n\nThe lines are the caller's — a fee given back, a shortfall completed —\non the accounts of that entry only. Like a reversal, an adjustment\ntakes the scope of the operation's kind and says why it was made; who\nasked for it is the calling service, and that is what is recorded.",
+        "operationId": "adjust_operation_api_v1_operations__operation_id__adjust_post",
+        "security": [
+          {
+            "ServiceToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "operation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Operation Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OperationAdjustRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationResultRead"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No X-Service-Token, a wrong one, or one the ledger does not know."
+          },
+          "403": {
+            "description": "The calling service is known, and is not allowed to do this."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/reconciliation": {
+      "get": {
+        "tags": [
+          "reconciliation"
+        ],
+        "summary": "Get Reconciliation",
+        "description": "Reconcile the ledger now.\n\n``200`` whatever it found: ``consistent`` in the body says whether any\nrule is broken, and the metrics remember this run.",
+        "operationId": "get_reconciliation_api_v1_reconciliation_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReconciliationRead"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No X-Service-Token, a wrong one, or one the ledger does not know."
+          },
+          "403": {
+            "description": "The calling service is known, and is not allowed to do this."
+          }
+        },
+        "security": [
+          {
+            "ServiceToken": []
+          }
+        ]
+      }
+    },
+    "/api/v1/reconciliation/rebuild": {
+      "post": {
+        "tags": [
+          "reconciliation"
+        ],
+        "summary": "Rebuild Projections",
+        "description": "Rebuild the balance and reserved projections from their sources.\n\nOnly accounts whose projections disagree are rewritten. The journal\nand the reservations are never touched; where they themselves put an\naccount below its floor, the rebuild refuses (``422``) instead.",
+        "operationId": "rebuild_projections_api_v1_reconciliation_rebuild_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RebuildRead"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No X-Service-Token, a wrong one, or one the ledger does not know."
+          },
+          "403": {
+            "description": "The calling service is known, and is not allowed to do this."
+          }
+        },
+        "security": [
+          {
+            "ServiceToken": []
+          }
+        ]
+      }
+    },
+    "/api/v1/events/dead-letters": {
+      "get": {
+        "tags": [
+          "events"
+        ],
+        "summary": "List Dead Letters",
+        "description": "The dead letters that still wait for a replay, oldest first.",
+        "operationId": "list_dead_letters_api_v1_events_dead_letters_get",
+        "security": [
+          {
+            "ServiceToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "description": "Dead letters to return.",
+              "default": 50,
+              "title": "Limit"
+            },
+            "description": "Dead letters to return."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/DeadLetterRead"
+                  },
+                  "title": "Response List Dead Letters Api V1 Events Dead Letters Get"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No X-Service-Token, a wrong one, or one the ledger does not know."
+          },
+          "403": {
+            "description": "The calling service is known, and is not allowed to do this."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/events/dead-letters/replay": {
+      "post": {
+        "tags": [
+          "events"
+        ],
+        "summary": "Replay Dead Letters",
+        "description": "Hand every waiting dead letter back to its handler.\n\nOne that is taken stops waiting; one that fails again goes on waiting,\nwith why. Nothing is applied twice.",
+        "operationId": "replay_dead_letters_api_v1_events_dead_letters_replay_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplayRead"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No X-Service-Token, a wrong one, or one the ledger does not know."
+          },
+          "403": {
+            "description": "The calling service is known, and is not allowed to do this."
+          }
+        },
+        "security": [
+          {
+            "ServiceToken": []
+          }
+        ]
+      }
+    },
+    "/api/v1/events/abandoned": {
+      "get": {
+        "tags": [
+          "events"
+        ],
+        "summary": "List Abandoned",
+        "description": "The events the publisher set aside, oldest first.",
+        "operationId": "list_abandoned_api_v1_events_abandoned_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/AbandonedEventRead"
+                  },
+                  "type": "array",
+                  "title": "Response List Abandoned Api V1 Events Abandoned Get"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No X-Service-Token, a wrong one, or one the ledger does not know."
+          },
+          "403": {
+            "description": "The calling service is known, and is not allowed to do this."
+          }
+        },
+        "security": [
+          {
+            "ServiceToken": []
+          }
+        ]
+      }
+    },
+    "/api/v1/events/abandoned/requeue": {
+      "post": {
+        "tags": [
+          "events"
+        ],
+        "summary": "Requeue Abandoned",
+        "description": "Put every abandoned event back to waiting; the publisher takes them on its next cycle.",
+        "operationId": "requeue_abandoned_api_v1_events_abandoned_requeue_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequeueRead"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No X-Service-Token, a wrong one, or one the ledger does not know."
+          },
+          "403": {
+            "description": "The calling service is known, and is not allowed to do this."
+          }
+        },
+        "security": [
+          {
+            "ServiceToken": []
+          }
+        ]
+      }
+    },
+    "/api/v1/metrics": {
+      "get": {
+        "tags": [
+          "metrics"
+        ],
+        "summary": "Metrics",
+        "description": "The operational metrics, in the Prometheus text format.",
+        "operationId": "metrics_api_v1_metrics_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No X-Service-Token, a wrong one, or one the ledger does not know."
+          },
+          "403": {
+            "description": "The calling service is known, and is not allowed to do this."
+          }
+        },
+        "security": [
+          {
+            "ServiceToken": []
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AbandonedEventRead": {
+        "properties": {
+          "event_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Event Id"
+          },
+          "event_type": {
+            "type": "string",
+            "title": "Event Type"
+          },
+          "aggregate_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Aggregate Id"
+          },
+          "payload": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Payload"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "publish_attempts": {
+            "type": "integer",
+            "title": "Publish Attempts"
+          },
+          "abandoned_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Abandoned At"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error"
+          }
+        },
+        "type": "object",
+        "required": [
+          "event_id",
+          "event_type",
+          "aggregate_id",
+          "payload",
+          "created_at",
+          "publish_attempts",
+          "abandoned_at",
+          "last_error"
+        ],
+        "title": "AbandonedEventRead",
+        "description": "An event the publisher set aside, waiting to be re-queued."
+      },
+      "AccountRead": {
+        "properties": {
+          "account_reference": {
+            "type": "string",
+            "title": "Account Reference"
+          },
+          "control_code": {
+            "type": "string",
+            "title": "Control Code"
+          },
+          "normal_balance": {
+            "$ref": "#/components/schemas/Direction"
+          },
+          "currency": {
+            "$ref": "#/components/schemas/Currency"
+          },
+          "balance": {
+            "type": "integer",
+            "title": "Balance"
+          },
+          "reserved": {
+            "type": "integer",
+            "title": "Reserved"
+          },
+          "available_balance": {
+            "type": "integer",
+            "title": "Available Balance"
+          },
+          "status": {
+            "$ref": "#/components/schemas/LedgerAccountStatus"
+          },
+          "bank_account_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bank Account Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "account_reference",
+          "control_code",
+          "normal_balance",
+          "currency",
+          "balance",
+          "reserved",
+          "available_balance",
+          "status",
+          "bank_account_id"
+        ],
+        "title": "AccountRead",
+        "description": "A ledger account as the ledger sees it."
+      },
+      "BacklogsRead": {
+        "properties": {
+          "outbox_pending": {
+            "type": "integer",
+            "title": "Outbox Pending"
+          },
+          "outbox_pending_since": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outbox Pending Since"
+          },
+          "outbox_abandoned": {
+            "type": "integer",
+            "title": "Outbox Abandoned"
+          },
+          "dead_letters_waiting": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Dead Letters Waiting"
+          },
+          "dead_letters_waiting_since": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dead Letters Waiting Since"
+          },
+          "deferred_waiting": {
+            "type": "integer",
+            "title": "Deferred Waiting"
+          },
+          "deferred_waiting_since": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deferred Waiting Since"
+          }
+        },
+        "type": "object",
+        "required": [
+          "outbox_pending",
+          "outbox_pending_since",
+          "outbox_abandoned",
+          "dead_letters_waiting",
+          "dead_letters_waiting_since",
+          "deferred_waiting",
+          "deferred_waiting_since"
+        ],
+        "title": "BacklogsRead",
+        "description": "What waits to be delivered or applied, and since when."
+      },
+      "BalanceRead": {
+        "properties": {
+          "account_reference": {
+            "type": "string",
+            "title": "Account Reference"
+          },
+          "currency": {
+            "$ref": "#/components/schemas/Currency"
+          },
+          "balance": {
+            "type": "integer",
+            "title": "Balance"
+          },
+          "reserved": {
+            "type": "integer",
+            "title": "Reserved"
+          },
+          "available_balance": {
+            "type": "integer",
+            "title": "Available Balance"
+          },
+          "status": {
+            "$ref": "#/components/schemas/LedgerAccountStatus"
+          }
+        },
+        "type": "object",
+        "required": [
+          "account_reference",
+          "currency",
+          "balance",
+          "reserved",
+          "available_balance",
+          "status"
+        ],
+        "title": "BalanceRead",
+        "description": "An account's ledger balance, what holds keep, and what is available."
+      },
+      "CaptureRead": {
+        "properties": {
+          "verdict": {
+            "$ref": "#/components/schemas/PostingVerdict"
+          },
+          "replayed": {
+            "type": "boolean",
+            "title": "Replayed"
+          },
+          "reservation": {
+            "$ref": "#/components/schemas/ReservationRead"
+          }
+        },
+        "type": "object",
+        "required": [
+          "verdict",
+          "replayed",
+          "reservation"
+        ],
+        "title": "CaptureRead",
+        "description": "What a capture did: the verdict of its posting and the hold as it stands."
+      },
+      "Currency": {
+        "type": "string",
+        "enum": [
+          "IRR"
+        ],
+        "title": "Currency"
+      },
+      "DeadLetterRead": {
+        "properties": {
+          "dead_letter_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Dead Letter Id"
+          },
+          "event_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Id"
+          },
+          "event_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Type"
+          },
+          "schema_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Schema Version"
+          },
+          "failure": {
+            "$ref": "#/components/schemas/Failure"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason"
+          },
+          "attempts": {
+            "type": "integer",
+            "title": "Attempts"
+          },
+          "handler_name": {
+            "type": "string",
+            "title": "Handler Name"
+          },
+          "topic": {
+            "type": "string",
+            "title": "Topic"
+          },
+          "partition": {
+            "type": "integer",
+            "title": "Partition"
+          },
+          "offset": {
+            "type": "integer",
+            "title": "Offset"
+          },
+          "value": {
+            "type": "string",
+            "title": "Value"
+          },
+          "failed_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Failed At"
+          },
+          "replay_attempts": {
+            "type": "integer",
+            "title": "Replay Attempts"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error"
+          }
+        },
+        "type": "object",
+        "required": [
+          "dead_letter_id",
+          "event_id",
+          "event_type",
+          "schema_version",
+          "failure",
+          "reason",
+          "attempts",
+          "handler_name",
+          "topic",
+          "partition",
+          "offset",
+          "value",
+          "failed_at",
+          "replay_attempts",
+          "last_error"
+        ],
+        "title": "DeadLetterRead",
+        "description": "A message the consumer gave up on, kept whole until a replay takes it."
+      },
+      "Direction": {
+        "type": "string",
+        "enum": [
+          "DEBIT",
+          "CREDIT"
+        ],
+        "title": "Direction"
+      },
+      "ExternalTransferRequest": {
+        "properties": {
+          "operation_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9:_-]{0,127}$",
+            "title": "Operation Id",
+            "description": "Your idempotency key for this operation, for example ``{transfer_id}:execute``. A request repeated with the same key never posts twice: it answers with the outcome the first one recorded. The outcome of a key is final — another attempt is another key."
+          },
+          "currency": {
+            "type": "string",
+            "const": "IRR",
+            "title": "Currency",
+            "description": "Amounts are integers in Rials; the ledger keeps no other currency.",
+            "default": "IRR"
+          },
+          "type": {
+            "type": "string",
+            "const": "EXTERNAL_TRANSFER",
+            "title": "Type"
+          },
+          "source_account_reference": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Source Account Reference",
+            "description": "The account that pays the amount and the fee."
+          },
+          "amount": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Amount",
+            "description": "Rials sent out through the rail."
+          },
+          "fee": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Fee",
+            "description": "Rials the bank keeps on top of the amount; the source pays them too.",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "operation_id",
+          "type",
+          "source_account_reference",
+          "amount"
+        ],
+        "title": "ExternalTransferRequest",
+        "description": "Money leaves the bank through a payment rail; the bank keeps the fee.\n\nThe amount waits in transit until the rail settles it. The beneficiary\nis not the ledger's to know: this request names the paying account only."
+      },
+      "Failure": {
+        "type": "string",
+        "enum": [
+          "UNPROCESSABLE",
+          "RETRIES_EXHAUSTED"
+        ],
+        "title": "Failure",
+        "description": "Why the ledger gave up on a message."
+      },
+      "FindingRead": {
+        "properties": {
+          "check": {
+            "type": "string",
+            "title": "Check"
+          },
+          "violations": {
+            "type": "integer",
+            "title": "Violations"
+          },
+          "examples": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Examples"
+          }
+        },
+        "type": "object",
+        "required": [
+          "check",
+          "violations",
+          "examples"
+        ],
+        "title": "FindingRead",
+        "description": "What one rule came to."
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "InTransitRead": {
+        "properties": {
+          "balance": {
+            "type": "integer",
+            "title": "Balance"
+          },
+          "transfers": {
+            "type": "integer",
+            "title": "Transfers"
+          }
+        },
+        "type": "object",
+        "required": [
+          "balance",
+          "transfers"
+        ],
+        "title": "InTransitRead",
+        "description": "Money sent out through a payment rail and not settled by it yet."
+      },
+      "JournalLineRequest": {
+        "properties": {
+          "account_reference": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Account Reference",
+            "description": "The account this leg moves: an in-bank account number."
+          },
+          "direction": {
+            "$ref": "#/components/schemas/Direction"
+          },
+          "amount": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Amount",
+            "description": "Rials. Always positive."
+          }
+        },
+        "type": "object",
+        "required": [
+          "account_reference",
+          "direction",
+          "amount"
+        ],
+        "title": "JournalLineRequest",
+        "description": "One leg of the journal entry the caller sends."
+      },
+      "LedgerAccountStatus": {
+        "type": "string",
+        "enum": [
+          "PENDING_ACTIVATION",
+          "ACTIVE",
+          "FROZEN",
+          "BLOCKED",
+          "CLOSED",
+          "CLOSING"
+        ],
+        "title": "LedgerAccountStatus",
+        "description": "An account's status: Account Service's own, plus one of the ledger's.\n\nThe first five are the bank account's status at Account Service, kept\nexactly as its lifecycle events report it. ``CLOSING`` is the ledger's\nown: the bank account is closed there but still holds funds here."
+      },
+      "LedgerCountsRead": {
+        "properties": {
+          "accounts": {
+            "type": "integer",
+            "title": "Accounts"
+          },
+          "journal_entries": {
+            "type": "integer",
+            "title": "Journal Entries"
+          },
+          "journal_lines": {
+            "type": "integer",
+            "title": "Journal Lines"
+          },
+          "posting_operations": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Posting Operations"
+          },
+          "reservations": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Reservations"
+          },
+          "dead_letters_replayed": {
+            "type": "integer",
+            "title": "Dead Letters Replayed"
+          },
+          "outbox_published_after_retry": {
+            "type": "integer",
+            "title": "Outbox Published After Retry"
+          }
+        },
+        "type": "object",
+        "required": [
+          "accounts",
+          "journal_entries",
+          "journal_lines",
+          "posting_operations",
+          "reservations",
+          "dead_letters_replayed",
+          "outbox_published_after_retry"
+        ],
+        "title": "LedgerCountsRead",
+        "description": "How much of everything the ledger holds: the size of what was reconciled."
+      },
+      "LoanDisbursementRequest": {
+        "properties": {
+          "operation_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9:_-]{0,127}$",
+            "title": "Operation Id",
+            "description": "Your idempotency key for this operation, for example ``{transfer_id}:execute``. A request repeated with the same key never posts twice: it answers with the outcome the first one recorded. The outcome of a key is final — another attempt is another key."
+          },
+          "currency": {
+            "type": "string",
+            "const": "IRR",
+            "title": "Currency",
+            "description": "Amounts are integers in Rials; the ledger keeps no other currency.",
+            "default": "IRR"
+          },
+          "type": {
+            "type": "string",
+            "const": "LOAN_DISBURSEMENT",
+            "title": "Type"
+          },
+          "account_reference": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Account Reference",
+            "description": "The borrower's account."
+          },
+          "amount": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Amount",
+            "description": "Rials paid out to the borrower."
+          }
+        },
+        "type": "object",
+        "required": [
+          "operation_id",
+          "type",
+          "account_reference",
+          "amount"
+        ],
+        "title": "LoanDisbursementRequest",
+        "description": "A loan is paid out: the borrower's account receives the amount."
+      },
+      "LoanRepaymentRequest": {
+        "properties": {
+          "operation_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9:_-]{0,127}$",
+            "title": "Operation Id",
+            "description": "Your idempotency key for this operation, for example ``{transfer_id}:execute``. A request repeated with the same key never posts twice: it answers with the outcome the first one recorded. The outcome of a key is final — another attempt is another key."
+          },
+          "currency": {
+            "type": "string",
+            "const": "IRR",
+            "title": "Currency",
+            "description": "Amounts are integers in Rials; the ledger keeps no other currency.",
+            "default": "IRR"
+          },
+          "type": {
+            "type": "string",
+            "const": "LOAN_REPAYMENT",
+            "title": "Type"
+          },
+          "account_reference": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Account Reference",
+            "description": "The borrower's account."
+          },
+          "amount": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Amount",
+            "description": "Rials the borrower pays, interest included."
+          },
+          "interest": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Interest",
+            "description": "The part of ``amount`` that is interest; it cannot exceed ``amount``.",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "operation_id",
+          "type",
+          "account_reference",
+          "amount"
+        ],
+        "title": "LoanRepaymentRequest",
+        "description": "A loan is paid back out of the borrower's balance, the interest included.\n\nThe borrower pays ``amount``; the part that is ``interest`` is the\nbank's income and the rest pays the loan down."
+      },
+      "OperationAdjustRequest": {
+        "properties": {
+          "operation_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9:_-]{0,127}$",
+            "title": "Operation Id",
+            "description": "Your idempotency key for this operation, for example ``{transfer_id}:execute``. A request repeated with the same key never posts twice: it answers with the outcome the first one recorded. The outcome of a key is final — another attempt is another key."
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Reason",
+            "description": "Why the entry is corrected."
+          },
+          "lines": {
+            "items": {
+              "$ref": "#/components/schemas/JournalLineRequest"
+            },
+            "type": "array",
+            "minItems": 2,
+            "title": "Lines",
+            "description": "The correction itself."
+          }
+        },
+        "type": "object",
+        "required": [
+          "operation_id",
+          "reason",
+          "lines"
+        ],
+        "title": "OperationAdjustRequest",
+        "description": "A request to correct part of the entry posted under the operation in the path.\n\nThe correction is one balanced journal entry on the accounts of the\nentry it corrects — a fee given back, a shortfall completed. Anything\nelse is a new operation, not an adjustment."
+      },
+      "OperationResultRead": {
+        "properties": {
+          "operation_id": {
+            "type": "string",
+            "title": "Operation Id"
+          },
+          "result": {
+            "$ref": "#/components/schemas/PostingVerdict",
+            "description": "POSTED: the operation posted, and journal_entry_id names its entry. DUPLICATE: this operation id was already recorded; the rest of the body is that recorded outcome. INSUFFICIENT_FUNDS, ACCOUNT_INELIGIBLE: refused by the state of an account, and detail says why — nothing moved."
+          },
+          "journal_entry_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Journal Entry Id"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          },
+          "replayed": {
+            "type": "boolean",
+            "title": "Replayed"
+          }
+        },
+        "type": "object",
+        "required": [
+          "operation_id",
+          "result",
+          "journal_entry_id",
+          "detail",
+          "replayed"
+        ],
+        "title": "OperationResultRead",
+        "description": "The final answer for an operation id."
+      },
+      "OperationReverseRequest": {
+        "properties": {
+          "operation_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9:_-]{0,127}$",
+            "title": "Operation Id",
+            "description": "Your idempotency key for this operation, for example ``{transfer_id}:execute``. A request repeated with the same key never posts twice: it answers with the outcome the first one recorded. The outcome of a key is final — another attempt is another key."
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Reason",
+            "description": "Why the entry is corrected."
+          }
+        },
+        "type": "object",
+        "required": [
+          "operation_id",
+          "reason"
+        ],
+        "title": "OperationReverseRequest",
+        "description": "A request to undo, in full, the entry posted under the operation in the path.\n\nIt does not say who asks: the ledger records the service the request was\nauthenticated as."
+      },
+      "PostingVerdict": {
+        "type": "string",
+        "enum": [
+          "POSTED",
+          "DUPLICATE",
+          "INSUFFICIENT_FUNDS",
+          "ACCOUNT_INELIGIBLE"
+        ],
+        "title": "PostingVerdict",
+        "description": "What the ledger answered for an operation. Values are the published contract.\n\n``UNAVAILABLE`` and ``TIMEOUT_UNKNOWN`` never appear here: they\ndescribe a request that got no answer, which by definition has no result."
+      },
+      "RebuildRead": {
+        "properties": {
+          "repaired": {
+            "items": {
+              "$ref": "#/components/schemas/RepairedAccountRead"
+            },
+            "type": "array",
+            "title": "Repaired"
+          },
+          "reconciliation": {
+            "$ref": "#/components/schemas/ReconciliationRead"
+          }
+        },
+        "type": "object",
+        "required": [
+          "repaired",
+          "reconciliation"
+        ],
+        "title": "RebuildRead",
+        "description": "What rebuilding the projections repaired, and how the ledger stands afterwards."
+      },
+      "ReconciliationRead": {
+        "properties": {
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Started At"
+          },
+          "took_ms": {
+            "type": "integer",
+            "title": "Took Ms"
+          },
+          "consistent": {
+            "type": "boolean",
+            "title": "Consistent"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/LedgerCountsRead"
+          },
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/FindingRead"
+            },
+            "type": "array",
+            "title": "Checks"
+          },
+          "backlogs": {
+            "$ref": "#/components/schemas/BacklogsRead"
+          },
+          "in_transit": {
+            "$ref": "#/components/schemas/InTransitRead"
+          }
+        },
+        "type": "object",
+        "required": [
+          "started_at",
+          "took_ms",
+          "consistent",
+          "counts",
+          "checks",
+          "backlogs",
+          "in_transit"
+        ],
+        "title": "ReconciliationRead",
+        "description": "What one reconciliation of the whole ledger found."
+      },
+      "RepairedAccountRead": {
+        "properties": {
+          "account": {
+            "type": "string",
+            "title": "Account"
+          },
+          "balance": {
+            "type": "integer",
+            "title": "Balance"
+          },
+          "reserved": {
+            "type": "integer",
+            "title": "Reserved"
+          }
+        },
+        "type": "object",
+        "required": [
+          "account",
+          "balance",
+          "reserved"
+        ],
+        "title": "RepairedAccountRead",
+        "description": "An account whose projections were rebuilt."
+      },
+      "ReplayRead": {
+        "properties": {
+          "replayed": {
+            "type": "integer",
+            "title": "Replayed"
+          },
+          "still_waiting": {
+            "type": "integer",
+            "title": "Still Waiting"
+          }
+        },
+        "type": "object",
+        "required": [
+          "replayed",
+          "still_waiting"
+        ],
+        "title": "ReplayRead",
+        "description": "What one replay of the dead letters came to."
+      },
+      "RequeueRead": {
+        "properties": {
+          "requeued": {
+            "type": "integer",
+            "title": "Requeued"
+          }
+        },
+        "type": "object",
+        "required": [
+          "requeued"
+        ],
+        "title": "RequeueRead",
+        "description": "How many abandoned events went back to waiting for the publisher."
+      },
+      "ReservationCaptureRequest": {
+        "properties": {
+          "lines": {
+            "items": {
+              "$ref": "#/components/schemas/JournalLineRequest"
+            },
+            "type": "array",
+            "minItems": 2,
+            "title": "Lines"
+          }
+        },
+        "type": "object",
+        "required": [
+          "lines"
+        ],
+        "title": "ReservationCaptureRequest",
+        "description": "The balanced journal entry that takes the held funds.\n\nThe reserved account's share of the entry must be a decrease of at most\nthe held amount; the rest of the hold is given back. All legs (the\ndestination, a fee, ...) go in this one entry, so they post together."
+      },
+      "ReservationCreateRequest": {
+        "properties": {
+          "operation_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9:_-]{0,127}$",
+            "title": "Operation Id",
+            "description": "Your idempotency key for this request. A request repeated with the same key never holds the funds twice; it answers with the hold it placed."
+          },
+          "account_reference": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Account Reference"
+          },
+          "amount": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Amount",
+            "description": "Rials to hold."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Expires At",
+            "description": "In the future, with a time zone."
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "reference": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reference",
+            "description": "Your business reference (a transfer id, a loan id, ...)."
+          }
+        },
+        "type": "object",
+        "required": [
+          "operation_id",
+          "account_reference",
+          "amount",
+          "expires_at"
+        ],
+        "title": "ReservationCreateRequest",
+        "description": "A request to hold ``amount`` of the account until ``expires_at``."
+      },
+      "ReservationRead": {
+        "properties": {
+          "reservation_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Reservation Id"
+          },
+          "account_reference": {
+            "type": "string",
+            "title": "Account Reference"
+          },
+          "amount": {
+            "type": "integer",
+            "title": "Amount"
+          },
+          "currency": {
+            "$ref": "#/components/schemas/Currency"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ReservationStatus"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Expires At"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "ended_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ended At"
+          },
+          "captured_amount": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Captured Amount"
+          },
+          "journal_entry_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Journal Entry Id"
+          },
+          "operation_id": {
+            "type": "string",
+            "title": "Operation Id"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "reference": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reference"
+          }
+        },
+        "type": "object",
+        "required": [
+          "reservation_id",
+          "account_reference",
+          "amount",
+          "currency",
+          "status",
+          "expires_at",
+          "created_at",
+          "ended_at",
+          "captured_amount",
+          "journal_entry_id",
+          "operation_id",
+          "reason",
+          "reference"
+        ],
+        "title": "ReservationRead",
+        "description": "A reservation and everything known about how it ended."
+      },
+      "ReservationReleaseRequest": {
+        "properties": {
+          "reason": {
+            "type": "string",
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "reason"
+        ],
+        "title": "ReservationReleaseRequest",
+        "description": "Lift the hold. The reason is kept in the audit trail."
+      },
+      "ReservationStatus": {
+        "type": "string",
+        "enum": [
+          "ACTIVE",
+          "CAPTURED",
+          "RELEASED",
+          "EXPIRED"
+        ],
+        "title": "ReservationStatus"
+      },
+      "StatementLineRead": {
+        "properties": {
+          "entry_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Entry Id"
+          },
+          "line_no": {
+            "type": "integer",
+            "title": "Line No"
+          },
+          "posted_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Posted At"
+          },
+          "operation_id": {
+            "type": "string",
+            "title": "Operation Id"
+          },
+          "direction": {
+            "$ref": "#/components/schemas/Direction"
+          },
+          "amount": {
+            "type": "integer",
+            "title": "Amount"
+          },
+          "balance_after": {
+            "type": "integer",
+            "title": "Balance After"
+          },
+          "reverses_entry_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reverses Entry Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "entry_id",
+          "line_no",
+          "posted_at",
+          "operation_id",
+          "direction",
+          "amount",
+          "balance_after"
+        ],
+        "title": "StatementLineRead",
+        "description": "One line of a statement, with the balance it left behind."
+      },
+      "StatementPageRead": {
+        "properties": {
+          "account_reference": {
+            "type": "string",
+            "title": "Account Reference"
+          },
+          "currency": {
+            "$ref": "#/components/schemas/Currency"
+          },
+          "normal_balance": {
+            "$ref": "#/components/schemas/Direction"
+          },
+          "lines": {
+            "items": {
+              "$ref": "#/components/schemas/StatementLineRead"
+            },
+            "type": "array",
+            "title": "Lines"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "opening_balance": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Opening Balance"
+          },
+          "closing_balance": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Closing Balance"
+          }
+        },
+        "type": "object",
+        "required": [
+          "account_reference",
+          "currency",
+          "normal_balance",
+          "lines",
+          "next_cursor",
+          "opening_balance",
+          "closing_balance"
+        ],
+        "title": "StatementPageRead",
+        "description": "One page of an account's statement, newest first.\n\nFollow ``next_cursor`` to read further back; it is ``null`` once the\nbeginning of the account's history is reached. ``opening_balance`` is\nthe balance before the page's oldest line and ``closing_balance`` the\nbalance after its newest one, so the page always adds up."
+      },
+      "TransferRequest": {
+        "properties": {
+          "operation_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9:_-]{0,127}$",
+            "title": "Operation Id",
+            "description": "Your idempotency key for this operation, for example ``{transfer_id}:execute``. A request repeated with the same key never posts twice: it answers with the outcome the first one recorded. The outcome of a key is final — another attempt is another key."
+          },
+          "currency": {
+            "type": "string",
+            "const": "IRR",
+            "title": "Currency",
+            "description": "Amounts are integers in Rials; the ledger keeps no other currency.",
+            "default": "IRR"
+          },
+          "type": {
+            "type": "string",
+            "const": "TRANSFER",
+            "title": "Type"
+          },
+          "source_account_reference": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Source Account Reference",
+            "description": "The account that pays the amount and the fee."
+          },
+          "destination_account_reference": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Destination Account Reference",
+            "description": "The account that receives the amount."
+          },
+          "amount": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Amount",
+            "description": "Rials the destination receives."
+          },
+          "fee": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Fee",
+            "description": "Rials the bank keeps on top of the amount; the source pays them too.",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "operation_id",
+          "type",
+          "source_account_reference",
+          "destination_account_reference",
+          "amount"
+        ],
+        "title": "TransferRequest",
+        "description": "Money moves between two accounts of this bank; the bank keeps the fee.\n\nThe source pays the amount and the fee, the destination receives the\namount and the fee is the bank's income. All of it is one journal entry."
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      }
+    },
+    "securitySchemes": {
+      "ServiceToken": {
+        "type": "apiKey",
+        "description": "The calling service's own secret, as configured in SERVICE_TOKENS.",
+        "in": "header",
+        "name": "X-Service-Token"
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "health",
+      "description": "Liveness and readiness probes."
+    },
+    {
+      "name": "accounts",
+      "description": "Ledger accounts, their balances and their statements. Internal service API: requires the X-Service-Token header."
+    },
+    {
+      "name": "reservations",
+      "description": "Holds on an account's available balance: place, capture, release. Internal service API: requires the X-Service-Token header."
+    },
+    {
+      "name": "reconciliation",
+      "description": "What the ledger's records say about each other, and rebuilding the balance projections from their sources. Internal service API: requires the X-Service-Token header."
+    },
+    {
+      "name": "events",
+      "description": "Event delivery: the dead letters waiting for a replay and the abandoned events waiting to be re-queued. Internal service API: requires the X-Service-Token header."
+    },
+    {
+      "name": "metrics",
+      "description": "The operational metrics in the Prometheus text format. Requires the X-Service-Token header."
+    },
+    {
+      "name": "operations",
+      "description": "The bank's operations as other services post them (transfers, loan disbursements and repayments), what the ledger recorded under an operation id, and correcting a posted entry (a reversal, an adjustment). Internal service API: requires the X-Service-Token header."
+    }
+  ]
+}

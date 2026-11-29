@@ -1,0 +1,57 @@
+{
+  "describes": "A loan is paid back: the borrower pays the amount, the part that is interest is the bank's income, and the rest pays the loan down.",
+  "given": {
+    "902019850522678907": 600
+  },
+  "as": "lending-service",
+  "requests": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/operations",
+        "body": {
+          "operation_id": "11111111-1111-4111-8111-111111111111:disburse",
+          "type": "LOAN_DISBURSEMENT",
+          "account_reference": "902019850522678907",
+          "amount": 500,
+          "currency": "IRR"
+        }
+      },
+      "status": 200,
+      "response": {
+        "operation_id": "11111111-1111-4111-8111-111111111111:disburse",
+        "result": "POSTED",
+        "journal_entry_id": "efac61d1-587a-4780-a8b2-84ba8b72d2f4",
+        "detail": null,
+        "replayed": false
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/operations",
+        "body": {
+          "operation_id": "11111111-1111-4111-8111-111111111111:repayment:1",
+          "type": "LOAN_REPAYMENT",
+          "account_reference": "902019850522678907",
+          "amount": 100,
+          "interest": 10,
+          "currency": "IRR"
+        }
+      },
+      "status": 200,
+      "response": {
+        "operation_id": "11111111-1111-4111-8111-111111111111:repayment:1",
+        "result": "POSTED",
+        "journal_entry_id": "2e5a10ee-cef9-4ce7-8a62-eb3ed09e7522",
+        "detail": null,
+        "replayed": false
+      }
+    }
+  ],
+  "then": {
+    "902019850522678907": 1000,
+    "LOANS": 410,
+    "INTEREST-INCOME": 10
+  }
+}

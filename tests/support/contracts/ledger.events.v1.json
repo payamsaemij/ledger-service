@@ -1,0 +1,255 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "LedgerAccountClosing": {
+      "additionalProperties": false,
+      "properties": {
+        "event_id": {
+          "format": "uuid",
+          "title": "Event Id",
+          "type": "string"
+        },
+        "aggregate_id": {
+          "format": "uuid",
+          "title": "Aggregate Id",
+          "type": "string"
+        },
+        "occurred_at": {
+          "format": "date-time",
+          "title": "Occurred At",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        },
+        "event_type": {
+          "const": "ledger.account.closing",
+          "title": "Event Type",
+          "type": "string"
+        },
+        "producer": {
+          "const": "ledger-service",
+          "title": "Producer",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/LedgerAccountClosingPayload"
+        }
+      },
+      "required": [
+        "event_id",
+        "aggregate_id",
+        "occurred_at",
+        "schema_version",
+        "event_type",
+        "producer",
+        "payload"
+      ],
+      "title": "LedgerAccountClosing",
+      "type": "object"
+    },
+    "LedgerAccountClosingPayload": {
+      "additionalProperties": false,
+      "description": "The bank account was closed while funds were still in the ledger: money may now only leave it.",
+      "properties": {
+        "account_id": {
+          "format": "uuid",
+          "title": "Account Id",
+          "type": "string"
+        },
+        "account_number": {
+          "title": "Account Number",
+          "type": "string"
+        },
+        "balance": {
+          "title": "Balance",
+          "type": "integer"
+        },
+        "currency": {
+          "const": "IRR",
+          "title": "Currency",
+          "type": "string"
+        }
+      },
+      "required": [
+        "account_id",
+        "account_number",
+        "balance",
+        "currency"
+      ],
+      "title": "LedgerAccountClosingPayload",
+      "type": "object"
+    },
+    "LedgerAccountProvisioned": {
+      "additionalProperties": false,
+      "properties": {
+        "event_id": {
+          "format": "uuid",
+          "title": "Event Id",
+          "type": "string"
+        },
+        "aggregate_id": {
+          "format": "uuid",
+          "title": "Aggregate Id",
+          "type": "string"
+        },
+        "occurred_at": {
+          "format": "date-time",
+          "title": "Occurred At",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        },
+        "event_type": {
+          "const": "ledger.account.provisioned",
+          "title": "Event Type",
+          "type": "string"
+        },
+        "producer": {
+          "const": "ledger-service",
+          "title": "Producer",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/LedgerAccountProvisionedPayload"
+        }
+      },
+      "required": [
+        "event_id",
+        "aggregate_id",
+        "occurred_at",
+        "schema_version",
+        "event_type",
+        "producer",
+        "payload"
+      ],
+      "title": "LedgerAccountProvisioned",
+      "type": "object"
+    },
+    "LedgerAccountProvisionedPayload": {
+      "additionalProperties": false,
+      "description": "The ledger holds the financial account of a bank account: postings to its number are accepted.",
+      "properties": {
+        "account_id": {
+          "format": "uuid",
+          "title": "Account Id",
+          "type": "string"
+        },
+        "account_number": {
+          "title": "Account Number",
+          "type": "string"
+        },
+        "control_code": {
+          "title": "Control Code",
+          "type": "string"
+        }
+      },
+      "required": [
+        "account_id",
+        "account_number",
+        "control_code"
+      ],
+      "title": "LedgerAccountProvisionedPayload",
+      "type": "object"
+    },
+    "LedgerAccountProvisioningFailed": {
+      "additionalProperties": false,
+      "properties": {
+        "event_id": {
+          "format": "uuid",
+          "title": "Event Id",
+          "type": "string"
+        },
+        "aggregate_id": {
+          "format": "uuid",
+          "title": "Aggregate Id",
+          "type": "string"
+        },
+        "occurred_at": {
+          "format": "date-time",
+          "title": "Occurred At",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        },
+        "event_type": {
+          "const": "ledger.account.provisioning_failed",
+          "title": "Event Type",
+          "type": "string"
+        },
+        "producer": {
+          "const": "ledger-service",
+          "title": "Producer",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/LedgerAccountProvisioningFailedPayload"
+        }
+      },
+      "required": [
+        "event_id",
+        "aggregate_id",
+        "occurred_at",
+        "schema_version",
+        "event_type",
+        "producer",
+        "payload"
+      ],
+      "title": "LedgerAccountProvisioningFailed",
+      "type": "object"
+    },
+    "LedgerAccountProvisioningFailedPayload": {
+      "additionalProperties": false,
+      "description": "An ``account.opened`` the ledger could not act on. Announced once, never retried.",
+      "properties": {
+        "account_id": {
+          "format": "uuid",
+          "title": "Account Id",
+          "type": "string"
+        },
+        "account_number": {
+          "title": "Account Number",
+          "type": "string"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "account_id",
+        "account_number",
+        "reason"
+      ],
+      "title": "LedgerAccountProvisioningFailedPayload",
+      "type": "object"
+    }
+  },
+  "discriminator": {
+    "mapping": {
+      "ledger.account.closing": "#/$defs/LedgerAccountClosing",
+      "ledger.account.provisioned": "#/$defs/LedgerAccountProvisioned",
+      "ledger.account.provisioning_failed": "#/$defs/LedgerAccountProvisioningFailed"
+    },
+    "propertyName": "event_type"
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/LedgerAccountProvisioned"
+    },
+    {
+      "$ref": "#/$defs/LedgerAccountProvisioningFailed"
+    },
+    {
+      "$ref": "#/$defs/LedgerAccountClosing"
+    }
+  ]
+}

@@ -1,0 +1,51 @@
+{
+  "describes": "Transfer Service never learned whether its transfer posted. It asks under the same operation id: the recorded outcome answers, with the entry that was posted.",
+  "given": {
+    "901019700101123456": 1000,
+    "902019850522678907": 0
+  },
+  "as": "transfer-service",
+  "requests": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/operations",
+        "body": {
+          "operation_id": "11111111-1111-4111-8111-111111111111:execute",
+          "type": "TRANSFER",
+          "source_account_reference": "901019700101123456",
+          "destination_account_reference": "902019850522678907",
+          "amount": 100,
+          "fee": 25,
+          "currency": "IRR"
+        }
+      },
+      "status": 200,
+      "response": {
+        "operation_id": "11111111-1111-4111-8111-111111111111:execute",
+        "result": "POSTED",
+        "journal_entry_id": "0df29f3f-9dbd-4afb-8372-545b670ea9c6",
+        "detail": null,
+        "replayed": false
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/api/v1/operations/11111111-1111-4111-8111-111111111111:execute"
+      },
+      "status": 200,
+      "response": {
+        "operation_id": "11111111-1111-4111-8111-111111111111:execute",
+        "result": "DUPLICATE",
+        "journal_entry_id": "0df29f3f-9dbd-4afb-8372-545b670ea9c6",
+        "detail": null,
+        "replayed": true
+      }
+    }
+  ],
+  "then": {
+    "901019700101123456": 875,
+    "902019850522678907": 100
+  }
+}
