@@ -300,8 +300,9 @@ the opening arrives.
 
 What the ledger does not understand it reports instead of guessing at: a
 malformed envelope, a status it does not know, an opening that contradicts
-what it already holds. The consumer retries the message three times and
-then skips it with an ERROR log line; there is no dead-letter topic yet.
+what it already holds. Such an event is never retried — delivering it again
+cannot help — it is dead-lettered at once (see
+[Reliable delivery](#reliable-delivery)).
 
 ### What a status allows
 
@@ -326,7 +327,7 @@ may only go out of it, and the ledger announces `ledger.account.closing`.
 Each event is written to the outbox in the same transaction as the change
 it describes and published afterwards. Its `event_id` is minted when the
 row is written, so a publish that is retried is the same event to every
-consumer.
+consumer. Every event leaves in version 1 of its contract.
 
 | event_type | Written when | Payload |
 |---|---|---|
@@ -345,6 +346,107 @@ topic still holds (seven days), which provisions the accounts opened in
 that window. Accounts opened before the ledger listened — or whose events
 have expired — are not provisioned by replay: a backfill is left for the
 reconciliation work.
+
+### Reliable delivery
+
+Nothing here assumes Kafka delivers a message exactly once: the broker may
+deliver a message twice, and the ledger may crash anywhere. What makes that
+safe is that every effect is committed together with the memory of what
+caused it — the inbox row, the outbox row.
+
+| What fails | What happens |
+|---|---|
+| The ledger crashes after an event's effect, before its offset was committed | the broker delivers the event again; the inbox knows it, and nothing changes twice |
+| The broker takes an event but its acknowledgement is lost | the row stays unpublished and is published again — with the same `event_id`, so every consumer sees one event |
+| The database is down while an event arrives | the event is delivered again, waiting longer each time, up to `EVENT_DELIVERY_ATTEMPTS` deliveries |
+| The broker is down while events wait in the outbox | the publisher tries once per cycle and keeps the rows; they go out, in order, once the broker is back |
+| An event's handling still fails after the last attempt | the message is **dead-lettered** |
+| An event the ledger can never process | the message is dead-lettered at once, without a retry |
+| An event the broker will never take | its outbox row is **abandoned** |
+
+**Dead letters.** A dead letter is a message the consumer gave up on. It is
+kept whole in `dead_letter_events` — the message as it arrived, where it
+came from, what it claimed to be, and why it ended there — and only once
+that row is committed does the offset of the message move on. Nothing is
+lost by being skipped, nothing blocks the partition, and nothing in the
+table is ever deleted or rewritten; only a replay changes a row. A message
+delivered again after it was dead-lettered is recognised and not kept twice.
+The count of deliveries lives in memory: a message whose handling crashes the
+process instead of raising is delivered again after every restart, and never
+reaches the dead letters.
+
+Dead-lettered at once is what retrying cannot fix: a malformed envelope, a
+status Account Service has and the ledger does not, an opening that
+contradicts what the ledger holds, or a version of an event the ledger does
+not speak. Anything else — the database is down, say — is retried first:
+the wait before the second delivery is `EVENT_RETRY_BACKOFF_SECONDS`, and it
+doubles with every attempt.
+
+**Event versions.** The envelope's `schema_version` is the version of the
+event's contract. The versions the ledger speaks are one table,
+`AccountLifecycleHandler.SUPPORTED`: an event type and a version, and what
+applies it. A producer is never upgraded at the same instant as its
+consumers, so two versions of one event are on the topic for a while, and
+the ledger applies every version it speaks. A version it does not speak is
+refused as it is, never guessed at, and waits among the dead letters until a
+ledger that speaks it replays it. An event of a type the ledger does not act
+on is ignored, whatever its version. To support a new version, write what
+applies it and put it in the table. The ledger's own events are all
+published in version 1: a payload never changes under the version it was
+published with.
+
+**Publishing.** Events are published in the order they were written. The
+publisher stops at the first row the broker did not take, so nothing
+published later overtakes it — and a broker that is away costs one failed
+attempt per cycle, not one per row. A row the broker will never take as it
+is (a record it refuses, an envelope that cannot be built) is abandoned at
+once: it stays in the outbox with `last_error` and `abandoned_at` set, is
+left out of the publisher's scan, and goes out on a later cycle once it is
+re-queued.
+
+**Recovery.** Both dead ends have a way back, and both are safe to repeat:
+
+```python
+from app.application.ledger.events.account_events import AccountLifecycleHandler
+from app.application.ledger.events.outbox_publisher import OutboxPublisher
+from app.application.ledger.events.replay_dead_letters import ReplayDeadLettersHandler
+from app.infrastructure.config import Settings
+from app.infrastructure.db.engine import create_db_engine, create_session_factory
+from app.infrastructure.db.repositories.dead_letter_event import SqlAlchemyDeadLetterStore
+from app.infrastructure.db.repositories.outbox_event import SqlAlchemyEventOutbox
+from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
+from app.infrastructure.events import LEDGER_EVENTS_TOPIC
+from app.infrastructure.events.broker import KafkaEventBroker
+
+settings = Settings()
+session_factory = create_session_factory(create_db_engine(settings))
+handler = AccountLifecycleHandler(lambda: SqlAlchemyUnitOfWork(session_factory))
+
+# Once the cause is fixed — the database is back, or a newer ledger speaks the version.
+ReplayDeadLettersHandler(SqlAlchemyDeadLetterStore(session_factory), handler.handle).replay()
+
+# Once what kept the broker from taking them is fixed.
+OutboxPublisher(
+    outbox=SqlAlchemyEventOutbox(session_factory),
+    broker=KafkaEventBroker(settings.kafka_bootstrap_servers),
+    topic=LEDGER_EVENTS_TOPIC,
+).requeue_abandoned()
+```
+
+A replay hands each kept message back to the same handler, oldest first.
+Taken, the dead letter is stamped `replayed_at` and stops waiting; failed
+again, it goes on waiting with `last_error`. A message whose effect landed
+the first time is recognised by the inbox and changes nothing twice. To see
+what waits:
+
+```sql
+SELECT event_id, event_type, failure, reason, replay_attempts, last_error, failed_at
+FROM dead_letter_events WHERE replayed_at IS NULL ORDER BY failed_at;
+SELECT event_id, event_type, last_error, abandoned_at FROM outbox_events WHERE abandoned_at IS NOT NULL;
+```
+
+Neither is exposed over the API yet: endpoints and metrics for dead letters
+and event backlogs belong to the monitoring work.
 
 ## Tests
 
