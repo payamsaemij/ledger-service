@@ -7,6 +7,7 @@ here once, on a pass of its own.
 
 import asyncio
 import logging
+import threading
 
 import pytest
 
@@ -16,15 +17,23 @@ LOGGER = "tests.periodic"
 
 
 async def _run(outcomes: list, passes: int) -> tuple[int, list]:
-    """Run the loop until ``passes`` passes ran; what each pass does is the next of ``outcomes``.
+    """Run the loop through ``passes`` passes, each dealt with to the end.
 
-    The last outcome repeats for every pass after it. Returns how many passes
-    ran and what ``after`` was shown.
+    What each pass does is the next of ``outcomes``; the last outcome
+    repeats. A pass that is in flight when the loop is stopped is left its
+    outcome to keep (it is not the loop's to log any more), so one more pass
+    is started after the last and holds the loop until the test has stopped
+    it: only then is every pass under test finished with. Returns how many
+    passes ran and what ``after`` was shown.
     """
-    ran = []
+    ran: list[int] = []
+    release = threading.Event()
 
-    def pass_():
-        ran.append(None)
+    def pass_() -> object:
+        ran.append(len(ran))
+        if len(ran) > passes:
+            release.wait(timeout=10)
+            return "the pass that held the loop"
         outcome = outcomes[min(len(ran) - 1, len(outcomes) - 1)]
         if isinstance(outcome, Exception):
             raise outcome
@@ -37,13 +46,16 @@ async def _run(outcomes: list, passes: int) -> tuple[int, list]:
         )
     )
     try:
-        while len(ran) < passes:
+        # The holding pass starting means the loop has dealt with the passes
+        # before it — logged them, and shown their results.
+        while len(ran) <= passes:
             await asyncio.sleep(0.001)
     finally:
         loop.cancel()
+        release.set()
         with pytest.raises(asyncio.CancelledError):
             await loop
-    return len(ran), reported
+    return passes, reported
 
 
 def _heard(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str, bool]]:
@@ -111,3 +123,41 @@ def test_a_pass_that_succeeds_ends_the_run_of_failures(caplog: pytest.LogCapture
         asyncio.run(_run([bug, "well", bug], passes=4))
 
     assert _heard(caplog) == [first_failure(), first_failure(), still_failing(RuntimeError)]
+
+
+def test_stopping_waits_for_the_pass_in_flight_and_leaves_it_unjudged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Shutdown does not cut a pass short. The loop ends only once the pass
+    that was running has finished, and what came of it is logged by nobody:
+    the process is on its way out."""
+
+    async def stop_while_a_pass_is_in_flight() -> None:
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        def a_pass() -> None:
+            started.set()
+            release.wait(timeout=10)
+            finished.set()
+            raise RuntimeError("failed while the service was stopping")
+
+        loop = asyncio.ensure_future(
+            run_periodic(a_pass, 0.001, logger=logging.getLogger(LOGGER), name="a pass")
+        )
+        while not started.is_set():
+            await asyncio.sleep(0.001)
+
+        loop.cancel()
+        try:
+            await asyncio.sleep(0.05)
+            assert not loop.done() and not finished.is_set()  # it waits for the pass
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await loop
+        assert finished.is_set()
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        asyncio.run(stop_while_a_pass_is_in_flight())
+
+    assert _heard(caplog) == []
