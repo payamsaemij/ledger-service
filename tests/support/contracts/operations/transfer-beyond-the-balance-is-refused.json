@@ -1,0 +1,37 @@
+{
+  "describes": "The source cannot cover the amount and the fee. The refusal is the operation's final outcome, recorded under the operation id, and nothing moves.",
+  "given": {
+    "901019700101123456": 100,
+    "902019850522678907": 0
+  },
+  "as": "transfer-service",
+  "requests": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/operations",
+        "body": {
+          "operation_id": "11111111-1111-4111-8111-111111111111:execute",
+          "type": "TRANSFER",
+          "source_account_reference": "901019700101123456",
+          "destination_account_reference": "902019850522678907",
+          "amount": 100,
+          "fee": 25,
+          "currency": "IRR"
+        }
+      },
+      "status": 200,
+      "response": {
+        "operation_id": "11111111-1111-4111-8111-111111111111:execute",
+        "result": "INSUFFICIENT_FUNDS",
+        "journal_entry_id": null,
+        "detail": "would leave account '901019700101123456' with -25 available, below its floor of 0",
+        "replayed": false
+      }
+    }
+  ],
+  "then": {
+    "901019700101123456": 100,
+    "902019850522678907": 0
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "describes": "The destination is not an account the ledger holds. Refused as the operation's final outcome; nothing moves.",
+  "given": {
+    "901019700101123456": 1000
+  },
+  "as": "transfer-service",
+  "requests": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/operations",
+        "body": {
+          "operation_id": "11111111-1111-4111-8111-111111111111:execute",
+          "type": "TRANSFER",
+          "source_account_reference": "901019700101123456",
+          "destination_account_reference": "903019700101123459",
+          "amount": 100,
+          "fee": 25,
+          "currency": "IRR"
+        }
+      },
+      "status": 200,
+      "response": {
+        "operation_id": "11111111-1111-4111-8111-111111111111:execute",
+        "result": "ACCOUNT_INELIGIBLE",
+        "journal_entry_id": null,
+        "detail": "account '903019700101123459' is not provisioned in the ledger",
+        "replayed": false
+      }
+    }
+  ],
+  "then": {
+    "901019700101123456": 1000
+  }
+}

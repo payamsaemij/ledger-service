@@ -7,6 +7,7 @@ integration test.
 """
 
 import asyncio
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -30,7 +31,14 @@ STARTED = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 def _settings() -> Settings:
     return Settings(
         ledger_db_password="not-a-database-test",
-        service_token="events-runtime-test-service-token-0123456789",
+        service_tokens=json.dumps(
+            {
+                "events-runtime-test": {
+                    "token": "events-runtime-test-service-token-0123456789",
+                    "scopes": ["metrics:read"],
+                }
+            }
+        ),
         kafka_bootstrap_servers="127.0.0.1:29092",
         # Long enough that no batch is published before the test stops the runtime.
         outbox_poll_interval_seconds=3600,

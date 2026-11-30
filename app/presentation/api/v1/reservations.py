@@ -1,7 +1,8 @@
 """The reservation API: placing a hold, reading it, capturing it, releasing it.
 
-Internal service API: every endpoint requires the shared service token
-(see ``app.presentation.deps.require_service_token``).
+Internal service API: reading a hold takes ``reservations:read``, and
+placing, capturing or releasing one takes ``reservations:write``
+(see ``app.presentation.deps.require``).
 
 A hold is not money movement. Money moves only in a capture, as the one
 balanced journal entry the caller sends with it. Expiry needs no endpoint:
@@ -24,7 +25,14 @@ from app.application.ledger.posting import PostingVerdict
 from app.application.ledger.queries.get_reservation import GetReservationHandler
 from app.domain.ledger import AccountReference, Money, OperationId
 from app.domain.ledger.value_objects.currency import Currency
-from app.presentation.deps import get_uow, parse_journal_line, require_service_token
+from app.presentation.deps import (
+    ACCESS_REFUSALS,
+    Scope,
+    authenticate_service,
+    get_uow,
+    parse_journal_line,
+    require,
+)
 from app.presentation.schemas.reservation import (
     CaptureRead,
     ReservationCaptureRequest,
@@ -37,11 +45,17 @@ from app.presentation.schemas.reservation import (
 router = APIRouter(
     prefix="/reservations",
     tags=["reservations"],
-    dependencies=[Depends(require_service_token)],
+    responses=ACCESS_REFUSALS,
+    dependencies=[Depends(authenticate_service)],
 )
 
 
-@router.post("", response_model=ReservationRead, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=ReservationRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require(Scope.RESERVATIONS_WRITE))],
+)
 def place_reservation(
     payload: ReservationCreateRequest,
     response: Response,
@@ -68,7 +82,11 @@ def place_reservation(
     return to_reservation_read(result.reservation)
 
 
-@router.get("/{reservation_id}", response_model=ReservationRead)
+@router.get(
+    "/{reservation_id}",
+    response_model=ReservationRead,
+    dependencies=[Depends(require(Scope.RESERVATIONS_READ))],
+)
 def get_reservation(
     reservation_id: UUID,
     uow: UnitOfWork = Depends(get_uow),
@@ -77,7 +95,11 @@ def get_reservation(
     return to_reservation_read(GetReservationHandler(uow).handle(reservation_id))
 
 
-@router.post("/{reservation_id}/capture", response_model=CaptureRead)
+@router.post(
+    "/{reservation_id}/capture",
+    response_model=CaptureRead,
+    dependencies=[Depends(require(Scope.RESERVATIONS_WRITE))],
+)
 def capture_reservation(
     reservation_id: UUID,
     payload: ReservationCaptureRequest,
@@ -106,7 +128,11 @@ def capture_reservation(
     )
 
 
-@router.post("/{reservation_id}/release", response_model=ReservationRead)
+@router.post(
+    "/{reservation_id}/release",
+    response_model=ReservationRead,
+    dependencies=[Depends(require(Scope.RESERVATIONS_WRITE))],
+)
 def release_reservation(
     reservation_id: UUID,
     payload: ReservationReleaseRequest,

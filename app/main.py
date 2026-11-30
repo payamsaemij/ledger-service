@@ -24,6 +24,7 @@ from app.infrastructure.db.engine import create_db_engine, create_session_factor
 from app.infrastructure.db.repositories.reconciliation import SqlAlchemyReconciliationQueries
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 from app.infrastructure.events.runtime import EventsRuntime, start_events_runtime
+from app.infrastructure.logging import configure_logging
 from app.presentation.api.router import api_router
 from app.presentation.api.v1 import health
 from app.presentation.error_handlers import register_exception_handlers
@@ -123,6 +124,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
+    configure_logging()
     application = FastAPI(
         title=settings.app_name,
         version=settings.app_version,

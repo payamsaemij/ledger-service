@@ -1,10 +1,10 @@
 """The metrics endpoint: the operational state in the Prometheus text format.
 
-Internal service API: it requires the shared service token like every other
-endpoint (``app.presentation.deps.require_service_token``), because what it
-exports — how many postings were refused, how much money waits in transit —
-is the bank's business. Prometheus sends the token as a header in its
-scrape configuration.
+Internal service API: it takes ``metrics:read`` like no other endpoint
+(see ``app.presentation.deps.require``), because what it exports — how many
+postings were refused, how much money waits in transit — is the bank's
+business. A scraper gets a credential of its own with that scope and
+nothing else, and sends it as the ``X-Service-Token`` header.
 
 The answer is assembled from what the service remembers and never touches
 the database, so it is served while the database is down — when it is
@@ -15,10 +15,12 @@ exact is the moment it was taken.
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import PlainTextResponse
 
-from app.presentation.deps import require_service_token
+from app.presentation.deps import ACCESS_REFUSALS, Scope, require
 from app.presentation.metrics import CONTENT_TYPE, PoolReadings, operational_metrics, render
 
-router = APIRouter(tags=["metrics"], dependencies=[Depends(require_service_token)])
+router = APIRouter(
+    tags=["metrics"], responses=ACCESS_REFUSALS, dependencies=[Depends(require(Scope.METRICS_READ))]
+)
 
 
 @router.get("/metrics", response_class=PlainTextResponse)

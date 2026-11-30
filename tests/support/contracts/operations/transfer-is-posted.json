@@ -1,0 +1,37 @@
+{
+  "describes": "Transfer Service posts an internal transfer: the source pays the amount and the fee, the destination receives the amount, and all of it is one journal entry.",
+  "given": {
+    "901019700101123456": 1000,
+    "902019850522678907": 0
+  },
+  "as": "transfer-service",
+  "requests": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/operations",
+        "body": {
+          "operation_id": "11111111-1111-4111-8111-111111111111:execute",
+          "type": "TRANSFER",
+          "source_account_reference": "901019700101123456",
+          "destination_account_reference": "902019850522678907",
+          "amount": 100,
+          "fee": 25,
+          "currency": "IRR"
+        }
+      },
+      "status": 200,
+      "response": {
+        "operation_id": "11111111-1111-4111-8111-111111111111:execute",
+        "result": "POSTED",
+        "journal_entry_id": "8bb31fcd-0071-4c48-ba5c-34f721a2edee",
+        "detail": null,
+        "replayed": false
+      }
+    }
+  ],
+  "then": {
+    "901019700101123456": 875,
+    "902019850522678907": 100
+  }
+}

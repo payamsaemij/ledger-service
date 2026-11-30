@@ -11,7 +11,26 @@ services:
     env_file: .env
     environment:
       APP_PORT: "8004"
+    # The service writes its own request log, each line with its request id.
     command:
-      ["python", "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8004"]
+      [
+        "python",
+        "-m",
+        "uvicorn",
+        "app.main:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8004",
+        "--no-access-log",
+        "--timeout-graceful-shutdown",
+        "20",
+      ]
+    # A request being answered and an event being handled are finished before
+    # the process is killed: uvicorn waits 20s for requests, then the event
+    # workers stop. The default 10s could cut that short.
+    stop_grace_period: 45s
     # Database is NOT defined here on purpose:
     # PostgreSQL is provided by the banking-infra repository (ledger_db).
+    # Before the first start, and after every migration:
+    #   docker compose run --rm --no-deps app alembic upgrade head

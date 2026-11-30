@@ -1,7 +1,8 @@
 """The reconciliation API: what the ledger's records say about each other, and the one repair.
 
-Internal service API: every endpoint requires the shared service token
-(see ``app.presentation.deps.require_service_token``).
+Internal service API: the report is for services that hold
+``reconciliation:read``, and the rebuild for ``reconciliation:rebuild`` —
+an operator's scope, handed to few (see ``app.presentation.deps.require``).
 
 ``GET /reconciliation`` reconciles the whole ledger now and says what it
 found: every rule, what waits, and what is in transit to a payment rail. It
@@ -18,7 +19,14 @@ from fastapi import APIRouter, Depends
 from app.application.ledger.maintenance.rebuild_balances import RebuildBalancesHandler
 from app.application.ledger.maintenance.reconcile import ReconciliationState
 from app.application.ledger.ports import UnitOfWork
-from app.presentation.deps import get_reconciliation_state, get_uow, require_service_token
+from app.presentation.deps import (
+    ACCESS_REFUSALS,
+    Scope,
+    authenticate_service,
+    get_reconciliation_state,
+    get_uow,
+    require,
+)
 from app.presentation.schemas.reconciliation import (
     RebuildRead,
     ReconciliationRead,
@@ -29,11 +37,16 @@ from app.presentation.schemas.reconciliation import (
 router = APIRouter(
     prefix="/reconciliation",
     tags=["reconciliation"],
-    dependencies=[Depends(require_service_token)],
+    responses=ACCESS_REFUSALS,
+    dependencies=[Depends(authenticate_service)],
 )
 
 
-@router.get("", response_model=ReconciliationRead)
+@router.get(
+    "",
+    response_model=ReconciliationRead,
+    dependencies=[Depends(require(Scope.RECONCILIATION_READ))],
+)
 def get_reconciliation(
     state: ReconciliationState = Depends(get_reconciliation_state),
 ) -> ReconciliationRead:
@@ -45,7 +58,11 @@ def get_reconciliation(
     return to_reconciliation_read(state.run())
 
 
-@router.post("/rebuild", response_model=RebuildRead)
+@router.post(
+    "/rebuild",
+    response_model=RebuildRead,
+    dependencies=[Depends(require(Scope.RECONCILIATION_REBUILD))],
+)
 def rebuild_projections(
     state: ReconciliationState = Depends(get_reconciliation_state),
     uow: UnitOfWork = Depends(get_uow),

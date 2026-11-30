@@ -15,57 +15,100 @@ Kafka and announces its own events back.
 Python 3.14 · uv · FastAPI · SQLAlchemy 2 · Alembic · Pydantic 2 ·
 Pytest · Docker
 
+Run it: [Deployment](#deployment) · [Configuration](#configuration).
+Call it: [API](#api) · [Security](#security) · the
+[contracts](#contracts). Look after it: [Monitoring](#monitoring) ·
+[Logging](#logging) · [Operating the service](#operating-the-service).
+
 ## Local development
 
 ```bash
-cp .env.example .env      # fill LEDGER_DB_PASSWORD + SERVICE_TOKEN
+cp .env.example .env      # fill LEDGER_DB_PASSWORD + SERVICE_TOKENS
 uv sync
+uv run alembic upgrade head
 uv run pytest
-uv run uvicorn app.main:app --port 8004
+uv run uvicorn app.main:app --port 8004 --no-access-log
 ```
 
-## Docker
+`--no-access-log` is how the service is deployed: it writes its own request
+log, each line with its request id ([Logging](#logging)). Without it every
+request is logged twice.
+
+## Deployment
+
+One image, built from the repository's root and run on the host network, as
+every service of the platform is (ADR-018):
 
 ```bash
-docker compose up -d --build   # host network, binds 127.0.0.1:8004
+docker compose build
+docker compose run --rm --no-deps app alembic upgrade head   # once, and after every migration
+docker compose up -d                                        # 127.0.0.1:8004
 curl -s http://127.0.0.1:8004/health/ready
 ```
 
+With the whole platform it is run from `banking-infra`, whose
+`compose.stack.yaml` starts the ledger beside the other services on
+`127.0.0.1:8004` (that repository's README, *System Stack*).
+
+What the image is:
+
+- **Small and fixed.** A multi-stage build on `python:3.14-slim` with every
+  dependency locked in `uv.lock`: the application, its migrations, and
+  nothing else — no tests, no `.env`, no documentation (`.dockerignore`).
+- **Run by a user that can log in nowhere.** `app`, a system user with no
+  password and no shell, whose code is root's and read-only to it.
+- **Checked from inside.** `HEALTHCHECK` asks `/health/live` every 30
+  seconds: liveness, never readiness. An instance whose database is away is
+  not to be restarted; it is to be left alone until the database is back.
+- **Stopped gently.** On `SIGTERM`, requests in flight get 20 seconds, then
+  the event workers finish what they hold. `compose.yaml` gives the stop 45
+  (`stop_grace_period`): the default 10 could cut a posting, or an event's
+  offset, short.
+
+Configuration comes from the environment or a `.env` file
+([Configuration](#configuration)); the secrets are in [Security](#security).
+Migrations do not run at start-up: they are a step of their own, run once
+per version, before that version is started.
+
 ## Health
 
-- `GET /health/live` — liveness (process only)
-- `GET /health/ready` — readiness (database reachable)
+- `GET /health/live` — liveness (process only): `200` `{"status": "alive"}`.
+- `GET /health/ready` — readiness (database reachable): `200`
+  `{"status": "ready", "database": "up"}`, or `503`
+  `{"status": "unavailable", "database": "down"}`.
 
 The probes are open (the container health check carries no credentials)
-and are also served under `/api/v1`.
+and are also served under `/api/v1`. Kafka is in neither: an instance whose
+broker is away is ready — it answers every request, and its events wait.
 
 ## API
 
-Internal service API: every endpoint below requires the shared secret in
-the `X-Service-Token` header (`SERVICE_TOKEN`); anything else is a `401`.
-Amounts are integers in Rials, times are UTC.
+Internal service API: every endpoint below requires the caller's own secret
+in the `X-Service-Token` header, and is open only to the services whose
+scopes say so (see [Security](#security)); an unknown secret is a `401` and
+a service that may not do a thing is a `403`. Amounts are integers in
+Rials, times are UTC.
 
-| Endpoint | Returns |
-|---|---|
-| `GET /api/v1/accounts/{reference}` | the account: control account, normal balance, balance, status (its status at Account Service, or `CLOSING`) |
-| `GET /api/v1/accounts/{reference}/balance` | `balance`, `reserved` and `available_balance` |
-| `GET /api/v1/accounts/{reference}/statement?limit=20&cursor=…` | one page of the statement, newest first |
-| `GET /api/v1/reconciliation` | the ledger checked against itself: every rule, what waits, what is in transit |
-| `POST /api/v1/reconciliation/rebuild` | the balance projections rebuilt from their sources, then the ledger checked again |
-| `GET /api/v1/events/dead-letters` | the messages the consumer gave up on, oldest first |
-| `POST /api/v1/events/dead-letters/replay` | `{replayed, still_waiting}`: every dead letter handed back to its handler |
-| `GET /api/v1/events/abandoned` | the events the publisher set aside |
-| `POST /api/v1/events/abandoned/requeue` | `{requeued}`: the abandoned events back to waiting |
-| `GET /api/v1/metrics` | the operational metrics, in the Prometheus text format |
-| `POST /api/v1/reservations` | a new hold (`201`), or the hold a repeated `operation_id` placed (`200`) |
-| `GET /api/v1/reservations/{reservation_id}` | the reservation and, if it ended, how |
-| `POST /api/v1/reservations/{reservation_id}/capture` | posts a journal entry that takes the held funds |
-| `POST /api/v1/reservations/{reservation_id}/release` | lifts the hold; nothing moves |
-| `POST /api/v1/operations` | the outcome of posting a transfer, an external transfer, a loan disbursement or a loan repayment |
-| `GET /api/v1/operations/{operation_id}` | the outcome recorded under that operation id |
-| `POST /api/v1/operations/{operation_id}/reverse` | the outcome of undoing, in full, the entry posted under that operation |
-| `POST /api/v1/operations/{operation_id}/adjust` | the outcome of correcting part of that entry with a new one |
-
+| Endpoint | Scope | Returns |
+|---|---|---|
+| `GET /api/v1/accounts/{account_reference}` | `accounts:read` | the account: control account, normal balance, balance, status (its status at Account Service, or `CLOSING`) |
+| `GET /api/v1/accounts/{account_reference}/balance` | `accounts:read` | `balance`, `reserved` and `available_balance` |
+| `GET /api/v1/accounts/{account_reference}/statement?limit=20&cursor=…` | `accounts:read` | one page of the statement, newest first |
+| `GET /api/v1/reconciliation` | `reconciliation:read` | the ledger checked against itself: every rule, what waits, what is in transit |
+| `POST /api/v1/reconciliation/rebuild` | `reconciliation:rebuild` | the balance projections rebuilt from their sources, then the ledger checked again |
+| `GET /api/v1/events/dead-letters` | `events:manage` | the messages the consumer gave up on, oldest first |
+| `POST /api/v1/events/dead-letters/replay` | `events:manage` | `{replayed, still_waiting}`: every dead letter handed back to its handler |
+| `GET /api/v1/events/abandoned` | `events:manage` | the events the publisher set aside |
+| `POST /api/v1/events/abandoned/requeue` | `events:manage` | `{requeued}`: the abandoned events back to waiting |
+| `GET /api/v1/metrics` | `metrics:read` | the operational metrics, in the Prometheus text format |
+| `POST /api/v1/reservations` | `reservations:write` | a new hold (`201`), or the hold a repeated `operation_id` placed (`200`) |
+| `GET /api/v1/reservations/{reservation_id}` | `reservations:read` | the reservation and, if it ended, how |
+| `POST /api/v1/reservations/{reservation_id}/capture` | `reservations:write` | posts a journal entry that takes the held funds |
+| `POST /api/v1/reservations/{reservation_id}/release` | `reservations:write` | lifts the hold; nothing moves |
+| `POST /api/v1/operations` | `transfers:write` or `loans:write`, by `type` | the outcome of posting a transfer, an external transfer, a loan disbursement or a loan repayment |
+| `GET /api/v1/operations/{operation_id}` | `operations:read` | the outcome recorded under that operation id |
+| `POST /api/v1/operations/{operation_id}/reverse` | `corrections:write` and the scope of the entry's kind | the outcome of undoing, in full, the entry posted under that operation |
+| `POST /api/v1/operations/{operation_id}/adjust` | `corrections:write` and the scope of the entry's kind | the outcome of correcting part of that entry with a new one |
 The statement is paged with a cursor, not an offset: pass the page's
 `next_cursor` to read further back. Every line carries `balance_after`,
 the balance after its whole journal entry, and the page carries
@@ -169,9 +212,11 @@ customer's belongs, more interest than a repayment pays), a malformed
 request, or a recorded id sent with another request — never `409`, which
 this API keeps for "already done".
 
-**An answer that never arrived.** When the connection drops or the request
-times out, the caller does not know whether its operation posted. It
-resolves that under the same operation id, either way:
+**An answer that never arrived.** When the connection drops, the request
+times out, or the ledger answers `5xx` — it does not know either, its
+database having failed while it was working — the caller does not know
+whether its operation posted. It resolves that under the same operation id,
+either way:
 
 - `GET /api/v1/operations/{operation_id}` answers `200` with the recorded
   outcome (a posted operation answers `DUPLICATE` with its entry: it was
@@ -230,13 +275,167 @@ entry is already reversed (callers read every `409` as "already done");
 `422` anything else the ledger refuses — an operation id reused for
 another request, a reversal of a reversal, an entry that still has
 adjustments, an adjustment that reaches an account of another entry, a
-missing reason or requester.
+missing reason.
 
-Reversals and adjustments are for authenticated internal services (the
-`X-Service-Token`): each must say who asked for it (`requested_by`) and
-why (`reason`). Role-based authorization is not part of this service yet.
+Who may correct what is in [Security](#security): a correction takes two
+scopes, and the requester is recorded from the authentication.
 
 Interactive documentation: `/docs`.
+
+### When the ledger itself fails
+
+Two answers come from the service rather than from a rule of the ledger,
+and both keep the `{"detail": …}` shape:
+
+| Status | When | What the caller knows |
+|---|---|---|
+| `503` | the ledger's database is not answering: a connection refused or lost, a statement or a lock past its limit, every connection of the pool taken | the request did not complete, so nothing it did has lasted: it may be sent again under the same operation id |
+| `500` | anything else — a bug, a database error that is not a lost connection | the same, and nothing more: no table, no statement, no detail of the inside |
+
+Neither says what went wrong. The request id is in the answer's
+`X-Request-ID` and in the service's [log](#logging). Nothing waits forever:
+the service gives up on a connection after 5 seconds, on a statement after
+30 and on a lock after 10 (`app/infrastructure/db/engine.py`).
+
+### The callers
+
+**Transfer Service** calls the ledger through
+`FINANCIAL_EXECUTION_MODE=ledger` and is given a credential with
+`transfers:write`, `operations:read` and `corrections:write`. Its adapter
+(`app/infrastructure/execution/http_ledger.py`, in its own repository) is
+tested against the same contract files as this service, and its README has
+the mapping from the answers above to what Transfer does with them.
+
+**Lending Service** does not exist yet. When it is written, it is given
+`loans:write` and `operations:read`, and what it sends is the two loan
+examples of `tests/support/contracts/operations`.
+
+Neither holds a balance of its own. After a lost answer each asks under its
+operation id, as [above](#posting-the-banks-operations).
+
+## Security
+
+The ledger's API is called by services, never by customers. Every request
+is asked four questions, in order, and each is asked only once the one
+before it has been answered:
+
+| Question | Answered from | A "no" is |
+|---|---|---|
+| Which service is calling? | its secret | `401` |
+| May that service do this? | its scopes | `403` |
+| Can the accounts take it? | their status and what they have available | `200` with `INSUFFICIENT_FUNDS` or `ACCOUNT_INELIGIBLE`: the operation's final outcome, recorded |
+| Does it book? | the rules of the journal | `422`: recorded nowhere, and the operation id stays unused |
+
+A valid secret carries a request to the second question and no further.
+Possession of credentials never makes a financial operation valid: that is
+decided by the state of the accounts and the rules of double entry, for
+every caller alike.
+
+### Authentication: which service is calling
+
+Each calling service holds a secret of its own and sends it in the
+`X-Service-Token` header. The secret is what names the service: a request
+carrying the lending service's secret *is* the lending service, whatever
+else the request says about itself.
+
+A request with no secret, a wrong one, or one the ledger does not know is
+answered `401` with one fixed message, whichever of those it was. Every
+secret is compared on every request, in constant time, so neither the
+answer nor the time it takes says anything about them.
+
+The secrets are configured in `SERVICE_TOKENS`, one JSON object on a single
+line: each service's name, its secret and its scopes.
+
+```json
+{
+  "transfer-service": {
+    "token": "<a secret of its own>",
+    "scopes": ["accounts:read", "transfers:write", "reservations:write"]
+  },
+  "prometheus": {"token": "<another one>", "scopes": ["metrics:read"]}
+}
+```
+
+The ledger refuses to start unless every secret is 32 to 128 characters of
+letters, digits, `-` and `_` (`openssl rand -hex 32` gives one), no
+example value is in use, no two services share a secret, and — in
+production — each is at least 48 characters long. Nothing about the
+secrets is ever logged, echoed, or printed with an error: a configuration
+that fails says what is wrong with which service, never what the value was.
+
+### Authorization: what the service may do
+
+Each service holds a set of scopes and each endpoint requires exactly one —
+the Scope column of the [API table](#api). A service without it is
+answered `403`, naming it and the scope it lacks, and nothing is recorded
+or changed:
+
+```json
+{"detail": "transfer-service may not do this: it lacks loans:write"}
+```
+
+Three rules say what the scopes mean for money:
+
+- **Each kind of operation is its own scope.** The transfer service may
+  post transfers (`transfers:write`) and the lending service may post
+  loans (`loans:write`); neither can post the other's.
+- **A correction takes two scopes.** Reversing or adjusting an entry needs
+  `corrections:write` *and* the write scope of that entry's kind: whoever
+  may undo an operation could have posted it, so only a service allowed to
+  post it may take it back. An entry posted for no operation in particular
+  — a funding entry — has no kind, and takes `corrections:write` alone.
+- **Who asked is who was authenticated.** A correction records who asked
+  for it, and the ledger takes that from the authentication, never from the
+  request: the requester is the service whose secret was sent. A request
+  body has no field that could say otherwise.
+
+Reading and writing are separate scopes: `accounts:read`,
+`operations:read` and `reservations:read` answer questions and change
+nothing. The operational endpoints have scopes of their own, because they
+act on the whole ledger at once — rebuilding projections, replaying dead
+letters, re-queuing abandoned events — and they go only to an operator's
+credential. The metrics have one too, so that a scraper is given nothing
+else.
+
+A service is given the smallest set of scopes that lets it do its job. The
+ledger enforces the set it is given; it does not judge whether the set is
+sensible, so which service gets which scope is a deployment decision, and
+belongs in the review of that deployment's configuration.
+
+### Rotating a secret
+
+A service has exactly one secret, and no two services may share one, so a
+secret is never valid twice: changing one is the same change on both
+sides. Getting the order wrong loses nothing. A request with a secret the
+ledger no longer knows is refused before anything is touched, and the
+caller sends the same operation id again once its new secret is in place.
+
+### What this is, and what it is not
+
+- **Static secrets, a trusted network.** The ledger and its callers share
+  a secret; nothing is signed and nothing expires. That is the platform's
+  model for its own services, and it is only as safe as the network it
+  runs on: the services talk plain HTTP on the host's loopback, and traffic
+  between them is protected by that network — or by TLS terminated in
+  front of the service — never by this service itself.
+- **A file is not a vault.** `SERVICE_TOKENS` in a `.env` file is for
+  development. A real deployment supplies the same variable from the
+  platform's secret store.
+- **Writes are accounted for; reads are not.** Every posting, every
+  correction (with who asked, and why), every hold and every replay is
+  recorded in tables that nothing updates or deletes. Who read a balance or
+  a statement is not recorded; what each request leaves behind is one log
+  line (see [Logging](#logging)).
+- **No second pair of eyes.** A correction is one service's decision. A
+  reversal above some amount waiting for a second service's approval is
+  not built.
+- **No rate limiting.** The ledger limits nothing per caller; its callers
+  are services with a job to do, and limiting them is the platform
+  gateway's business when there is one.
+- **Nothing is encrypted here.** The database's disk and its backups are
+  the infrastructure's (see `banking-infra`).
+- **No compliance claim.** No jurisdiction's requirements have been
+  assessed against this service.
 
 ## Design notes
 
@@ -527,11 +726,12 @@ settled by it.
 ### Metrics
 
 `GET /api/v1/metrics` exports the operational state in the Prometheus text
-format. Like every endpoint it requires the service token, because what it
-exports — how many postings were refused, how much money waits in transit —
-is the bank's business; the scrape has to send the `X-Service-Token`
-header (a custom header in the scrape configuration, or a proxy in front
-that adds it).
+format. Like every endpoint it requires a secret, because what it exports —
+how many postings were refused, how much money waits in transit — is the
+bank's business. The scraper is given a credential of its own, holding
+`metrics:read` and nothing else, so it can do no harm if it leaks; the
+scrape sends it as the `X-Service-Token` header (a custom header in the
+scraper's configuration, or a proxy in front that adds it).
 
 | Metric | What it says |
 |---|---|
@@ -580,6 +780,9 @@ exported as zero.
   means an event will not go out until it is re-queued.
 - `ledger_kafka_consumer_lag` growing: the consumer is not keeping up, or
   is not running.
+- `time() - ledger_kafka_consumer_lag_timestamp_seconds` beyond a few
+  minutes: the consumer has not been able to measure its lag at all — there
+  is no broker to measure against, or it holds no partition.
 - `ledger_deferred_account_events_waiting_for_seconds` growing: a status
   event is waiting for an account whose opening never arrived.
 
@@ -591,22 +794,203 @@ ready": taking every instance out of service over a finding would turn a
 report into an outage. Findings go to the metrics, where an alert can name
 the rule.
 
+## Operating the service
+
+### Starting, upgrading, stopping
+
+1. **Before the first start, and after every version that carries a
+   migration:** `alembic upgrade head` against the ledger's database (from
+   the image: `docker compose run --rm --no-deps app alembic upgrade head`).
+   The service opens its own accounts itself; it does not run migrations.
+2. **Start.** On a configuration it will not run with, the service refuses
+   to start and names the setting — and, for a credential, the service: a
+   missing secret, an example secret, two services sharing one,
+   `DEBUG=true` in production. At start it connects to the database, opens
+   its own accounts, reconciles once, and starts the event workers and the
+   sweeps. A broker that is away changes none of that.
+3. **Stop.** `SIGTERM` (what `docker stop` and `docker compose down` send):
+   requests in flight get 20 seconds, the event workers finish the message
+   they hold, the connections are closed. Give the stop at least 45 seconds.
+4. **Several instances.** Start as many as needed. Each opens whatever own
+   account is missing and nothing more; the consumer group shares the topic
+   between them; a posting is made safe by the row locks of its accounts,
+   never by the instance that carries it.
+
+### When something is wrong
+
+| What is seen | What it means | What to do |
+|---|---|---|
+| `503` from every request; readiness says `database: down` | PostgreSQL is away, or every connection is taken | Nothing is lost while it is away — a refused request is recorded nowhere, and its caller sends it again under the same id. Bring the database back; the service needs nothing. |
+| Requests slow, then `503` | a statement or a lock is waiting past its limit | A transaction holds locks for long: look for the blocker in `pg_stat_activity`. |
+| `500`, with a request id | a bug, or a database error | Find the id in the log; the traceback follows its line. |
+| `401` from one service | its secret is not the one the ledger holds | Put the same secret on both sides ([Rotating a secret](#rotating-a-secret)). |
+| `403` from one service | it is not allowed to do that | Give it the scope at the ledger — or ask why it is asking. |
+| `ledger_outbox_events_pending_for_seconds` growing | the broker is away, or refuses the records | The log says which. Nothing is lost: the events go out, in order, once the broker is back. |
+| `ledger_kafka_consumer_lag_timestamp_seconds` standing still | the consumer has not measured its lag for want of a broker | As above. |
+| Dead letters waiting | an event could not be applied | [Reliable delivery](#reliable-delivery): fix the cause, then replay. |
+| A reconciliation rule broken | the records disagree | [When a rule is broken](#when-a-rule-is-broken). |
+| The service will not start | the message names the setting | Fix it. A start that cannot write its own accounts stops: the database is not writable. |
+
+### Backup and restore
+
+The ledger is its database: `ledger_db`, one PostgreSQL database, with no
+copy of its books anywhere else (Kafka holds its announcements for seven
+days, and announcements are not the books). It is backed up and restored
+with the platform's other databases by `banking-infra`'s scripts. Nothing
+in a restored ledger is rewritten, so a restore to an earlier moment has
+lost the postings made after it — and every caller has the means to find
+out: it asks under its operation ids, and sends again what is not recorded.
+
+## Configuration
+
+| Variable | Default | Says |
+|---|---|---|
+| `ENVIRONMENT` | `development` | `production` refuses `DEBUG=true` and secrets shorter than 48 characters |
+| `DEBUG` | `false` | with `true`, an unhandled error returns its traceback to the caller: never outside development |
+| `APP_HOST`, `APP_PORT` | `0.0.0.0`, `8000` | where the server listens inside the container; the deployment names the port |
+| `LEDGER_DB_HOST`, `LEDGER_DB_PORT`, `LEDGER_DB_NAME`, `LEDGER_DB_USER`, `LEDGER_DB_PASSWORD` | `127.0.0.1`, `5432`, `ledger_db`, `ledger_user`, — | the ledger's own database (`banking-infra` provisions it) |
+| `SERVICE_TOKENS` | — (required) | the calling services with their secrets and their scopes ([Security](#security)) |
+| `KAFKA_BOOTSTRAP_SERVERS` | `127.0.0.1:9092` | the broker |
+| `EVENTS_ENABLED` | `true` | both event workers; `false` to run without a broker |
+| `OUTBOX_POLL_INTERVAL_SECONDS` | `2` | how often the outbox is published |
+| `EVENT_DELIVERY_ATTEMPTS` | `6` | deliveries of a failing event before it is dead-lettered |
+| `EVENT_RETRY_BACKOFF_SECONDS` | `1` | the wait before the second delivery; it doubles each time, to 30 s |
+| `RECONCILIATION_ENABLED` | `true` | the periodic pass; `false` leaves the on-demand one |
+| `RECONCILIATION_INTERVAL_SECONDS` | `60` | how often the ledger is reconciled |
+| `RESERVATION_SWEEP_ENABLED` | `true` | the periodic sweep for lapsed holds |
+| `RESERVATION_SWEEP_INTERVAL_SECONDS` | `30` | how often |
+
+`.env.example` carries each with the same explanation as the code; a test
+fails if the example names a setting that does not exist, leaves out one the
+service needs, or holds a value the service refuses. Not settings, but limits of the service
+(`app/infrastructure/db/engine.py`): 5 seconds for a connection, 30 for a
+statement, 10 for a lock; a pool of 5 connections, and 10 more when they
+are all taken.
+
+## Logging
+
+Plain text on the standard streams, one line per record, where the
+platform's containers collect it: uvicorn's own lines and the service's,
+each `LEVEL: logger: message`. Structured (JSON) logging waits for the
+platform's log collector, which is planned and not deployed.
+
+**Every request leaves one line**, once it is answered:
+
+```
+INFO: app.presentation.middleware: POST /api/v1/operations -> 200 in 12ms (request-id=3f9a…)
+```
+
+- It names the request by its **route as the service declares it**
+  (`/api/v1/accounts/{account_reference}/statement`), never by the path as
+  it was sent: no account number, no cursor. No header and no body is in it.
+- It carries the **request id** the caller was given in `X-Request-ID`
+  (the caller's own, when it sent a well-formed one): the id to quote, and
+  to look for in the log of every service the request went through.
+- A refusal is a `WARNING` — a caller with a wrong secret or a wrong scope
+  says so on every request it makes — and a failure an `ERROR`. The health
+  probes are silent while they pass.
+- A request that ends in an exception leaves its line where the exception
+  is handled, with the request id; the server then logs the exception with
+  its traceback. A failed statement's parameters are never in it: no
+  account, amount or id is written with a failed statement.
+
+**Background passes** — the sweep, the publisher, reconciliation — log the
+first failure of a run with its traceback and then one line per cycle, so
+an outage does not bury the log. The Kafka client, which reports every
+reconnect in several lines, is held to its first line and then one every
+five seconds.
+
+Never written anywhere: a service secret, a database password, what a
+failed statement carried.
+
 ## Tests
 
 ```bash
 uv run pytest                 # everything: unit, API and integration
-uv run pytest tests/unit      # pure unit tests, no infrastructure needed
+uv run pytest tests/unit      # no infrastructure needed
+uv run pytest tests/api       # the real application
 ```
+
+### The layers
+
+| Suite | Proves | Needs |
+|---|---|---|
+| `tests/unit/domain` | the rules of money, the journal, the account, the hold, the correction | nothing |
+| `tests/unit/application` | each use case — its idempotency, its refusals — and the event handler and delivery policy, over in-memory ports | nothing |
+| `tests/unit/infrastructure`, `tests/unit/presentation` | the Kafka adapters, the wire envelope, the metrics text, the settings' fail-fast rules, the log | nothing |
+| `tests/integration` | what only PostgreSQL gives: constraints, triggers, row locks under real parallelism, one transaction per posting, the event tables, dead letters; and the Kafka adapters against a real broker | PostgreSQL; Kafka for one module |
+| `tests/api` | every endpoint through the real application: status codes, shapes, authorization, validation, failures, and the published contracts | PostgreSQL |
 
 The API and integration suites need the PostgreSQL provided by
 `banking-infra`. Each creates its own scratch database (`ledger_db_test_<pid>`
 and `ledger_db_test_api_<pid>`; override with `LEDGER_TEST_DB` and
 `LEDGER_TEST_DB_API`), migrates it and drops it again when the run
 finishes; the real `ledger_db` is never touched. The API suite runs the
-real application against its scratch database with a test-only service
-token. One integration module also needs the Kafka of `banking-infra`
-(`KAFKA_BOOTSTRAP_SERVERS`); it is skipped, with a clear reason, when no
-broker is reachable, and it uses a topic and consumer groups of its own.
+real application against its scratch database with test-only credentials,
+one per calling service (`tests/support/api.py`). The real-broker module
+uses a topic and consumer groups of its own, and is skipped, with a clear
+reason, when no broker is reachable. CI provides one, so there nothing is
+skipped.
+
+### Failures, and what each test verifies
+
+A ledger is judged by what it does when something breaks. Each failure
+below is staged by a test, and the test checks the money — the balances,
+the journal, what is recorded — not the message:
+
+| Failure staged | What the test verifies | Where |
+|---|---|---|
+| The answer to a posting is lost after the commit | the same operation id sent again answers `DUPLICATE` with the first entry: nothing posts twice | `test_operations_api`, `test_contract_api` |
+| The same REST request twice | one entry, one operation record | `test_operations_api`, `test_operations` |
+| The same Kafka message twice | the inbox knows it: one effect, one inbox row | `test_account_events`, `test_event_tables` |
+| Kafka away after a financial commit | the service starts, answers and stops; the event waits in the outbox, its failed attempts counted, and is not abandoned | `test_lifespan_broker_outage`, `test_outbox_publisher` |
+| The consumer crashes while handling a message | the effect is committed but the offset is not; the redelivery changes nothing twice | `test_event_tables`, `test_dead_letters` |
+| The publisher fails | the row stays unpublished, in order, and everything behind it waits | `test_outbox_publisher`, `test_event_tables` |
+| A database transaction rolls back | no entry, no line, no operation record is left; the operation id is still free, and the request can be sent again | `test_posting_persistence`, `test_failures_api` |
+| The database goes away | readiness says so; every request answers `503` with one sentence and nothing of the database; the metrics still answer; the service recovers by itself | `test_failures_api` |
+| A statement runs too long | it is cut off, the caller is told to try again, and nothing is recorded | `test_failures_api` |
+| A bug inside the service | `500` with nothing of the inside; the request id in the answer and in the log | `test_failures_api` |
+| Concurrent withdrawals | under real threads and real locks: no balance goes below its floor, and the same operation sent by many threads posts once | `test_concurrency`, `test_operations` |
+| A reversal sent twice | one reversal | `test_reversals`, `test_corrections_api` |
+| An `account.opened` that arrives after its status events | the status events wait, and are applied in order when it comes | `test_account_events`, `test_account_lifecycle` |
+| A provisioning that cannot succeed | reported once as `ledger.account.provisioning_failed`, and not retried | `test_account_events` |
+| A caller with a wrong secret, or without the scope | `401` or `403`; nothing is recorded or changed | `test_authorization_api` |
+
+### Contracts
+
+What another service is written against is written down in
+`tests/support/contracts`, and nothing changes it quietly:
+
+| File | Holds | Checked by |
+|---|---|---|
+| `openapi.json` | the API document, exactly as served | `test_contract_api`, on any difference |
+| `operations/` | what Transfer Service and Lending Service send and what the ledger answered: one example per file, replayed against the real service | `test_contract_api` |
+| `account.events.v1.json`, `ledger.events.v1.json` | the envelopes consumed and published, as JSON Schema | `test_event_contracts`, `test_contract_api` |
+
+To change a contract, change the service and write its files again:
+
+```bash
+uv run python -m tests.support.contracts   # the API document and both schemas
+```
+
+The operation examples hold the service's real answers and are kept by
+hand. Transfer-Service keeps a copy of `operations/` and tests its ledger
+adapter against the same files, so the two services agree on the same
+bytes. Lending Service does not exist yet; its contract is the two loan
+examples.
+
+### CI
+
+`.github/workflows/ci.yaml` runs on every push and on every pull request:
+
+- **lint** — `ruff check .`;
+- **test** — the whole suite with a PostgreSQL 18 and a one-node Kafka as
+  services: the migrations from an empty database, `alembic check` (models
+  and migrations agree), the contract files rewritten and compared (an API
+  changed without being published again fails here), and the Kafka adapters
+  tested against the broker, never skipped;
+- **docker-build** — the image built, and its code imported with settings
+  from the environment.
 
 ## Migrations
 

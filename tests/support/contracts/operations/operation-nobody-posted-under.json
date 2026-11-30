@@ -1,0 +1,18 @@
+{
+  "describes": "Nothing is recorded under an operation id. That is a fact about now — a request still on its way may post — so the caller sends its request again rather than concluding it never will.",
+  "given": {},
+  "as": "transfer-service",
+  "requests": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/api/v1/operations/33333333-3333-4333-8333-333333333333:execute"
+      },
+      "status": 404,
+      "response": {
+        "detail": "operation '33333333-3333-4333-8333-333333333333:execute' is unknown: nothing was posted under it"
+      }
+    }
+  ],
+  "then": {}
+}

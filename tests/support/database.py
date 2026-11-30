@@ -36,8 +36,11 @@ from app.infrastructure.config import Settings
 BANKING_INFRA_ENV_FILE = Path.home() / "Payam" / "Project" / "banking-infra" / ".env"
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-PG_HOST = "127.0.0.1"
-PG_PORT = 5432
+#: Where the suites find PostgreSQL: the ledger's own address, as the
+#: environment gives it (a CI service container publishes it on another
+#: port), and banking-infra's loopback port by default.
+PG_HOST = os.environ.get("LEDGER_DB_HOST") or "127.0.0.1"
+PG_PORT = int(os.environ.get("LEDGER_DB_PORT") or 5432)
 LEDGER_ROLE = "ledger_user"
 
 #: Every table of the ledger, truncated together after each test (one

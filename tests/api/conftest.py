@@ -10,9 +10,11 @@ opened again, as the application opens them when it starts: each test then
 begins from what a started service leaves behind, whichever test ran
 before it.
 
-The service token the app validates is a test-only value injected through
-the environment before ``Settings`` is snapshotted; tests send it in the
-``X-Service-Token`` header (``tests.support.api`` holds it and the paths).
+The services the app authenticates are test-only credentials injected
+through the environment (``SERVICE_TOKENS``) before ``Settings`` is
+snapshotted; tests send a service's secret in the ``X-Service-Token``
+header. ``tests.support.api`` holds them, what each service may do, and the
+paths.
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ from app.application.ledger.maintenance.provision_own_accounts import (
 from app.infrastructure.db.engine import build_db_url, create_db_engine, create_session_factory
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 from app.main import create_app
-from tests.support.api import TEST_SERVICE_TOKEN
+from tests.support.api import SERVICE_TOKENS
 from tests.support.database import (
     create_scratch,
     drop_scratch,
@@ -40,7 +42,7 @@ from tests.support.database import (
 SUITE_SETTINGS, TEST_DB_NAME = scratch_suite(
     "LEDGER_TEST_DB_API",
     "ledger_db_test_api",
-    extra_env={"SERVICE_TOKEN": TEST_SERVICE_TOKEN},
+    extra_env={"SERVICE_TOKENS": SERVICE_TOKENS},
 )
 SUITE_DB_URL = build_db_url(SUITE_SETTINGS)
 

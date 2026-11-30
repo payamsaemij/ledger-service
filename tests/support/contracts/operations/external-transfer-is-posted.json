@@ -1,0 +1,34 @@
+{
+  "describes": "An external transfer leaves the bank through a payment rail: the source pays the amount and the fee, and the amount waits in transit until the rail settles it.",
+  "given": {
+    "901019700101123456": 1000
+  },
+  "as": "transfer-service",
+  "requests": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/operations",
+        "body": {
+          "operation_id": "11111111-1111-4111-8111-111111111111:execute",
+          "type": "EXTERNAL_TRANSFER",
+          "source_account_reference": "901019700101123456",
+          "amount": 300,
+          "fee": 30,
+          "currency": "IRR"
+        }
+      },
+      "status": 200,
+      "response": {
+        "operation_id": "11111111-1111-4111-8111-111111111111:execute",
+        "result": "POSTED",
+        "journal_entry_id": "2233af12-1fba-4434-a70d-e87591c676c4",
+        "detail": null,
+        "replayed": false
+      }
+    }
+  ],
+  "then": {
+    "901019700101123456": 670
+  }
+}

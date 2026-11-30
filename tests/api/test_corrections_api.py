@@ -21,7 +21,9 @@ from tests.support.api import ACCOUNTS, AUTH, OPERATIONS, TRANSFER
 from tests.support.ledger import ALICE, BOB, CASH, FEE, line
 from tests.support.world import open_world
 
-JUSTIFICATION = {"reason": "sent twice", "requested_by": "transfer-service"}
+JUSTIFICATION = {"reason": "sent twice"}
+#: The service every request here is authenticated as (the full-access credential).
+CALLER = "back-office"
 VERDICTS = {"POSTED", "DUPLICATE", "INSUFFICIENT_FUNDS", "ACCOUNT_INELIGIBLE"}
 
 
@@ -63,7 +65,7 @@ def _leg(account, direction: str, amount: int) -> dict:
 #: The fee of the transfer given back to Alice, out of the fee income it went to.
 FEE_RETURNED = [_leg(ALICE, "CREDIT", 25), _leg(FEE, "DEBIT", 25)]
 
-WAIVED = {"reason": "the fee was waived", "requested_by": "back-office"}
+WAIVED = {"reason": "the fee was waived"}
 
 
 def _adjust(client, target: str, lines=None, headers=AUTH, **overrides):
@@ -127,7 +129,9 @@ class TestReversingAPosting:
         assert body["result"] in VERDICTS
         assert (_balance(client, ALICE), _balance(client, BOB), _balance(client, FEE)) == (1_000, 0, 0)
 
-    def test_the_reversal_names_the_entry_it_undoes_and_says_why(self, client, uow_factory) -> None:
+    def test_the_reversal_names_the_entry_it_undoes_and_says_why_and_by_whom(
+        self, client, uow_factory
+    ) -> None:
         open_world(uow_factory)
         target = _transfer(client)
         posted = _entry_of(client, target)
@@ -135,12 +139,8 @@ class TestReversingAPosting:
 
         reversal_id = UUID(response.json()["journal_entry_id"])
 
-        assert _correction_row(uow_factory, reversal_id) == (
-            posted,
-            None,
-            "sent twice",
-            "transfer-service",
-        )
+        # Who asked is not the request's to say: it is the service the request was authenticated as.
+        assert _correction_row(uow_factory, reversal_id) == (posted, None, "sent twice", CALLER)
         assert _correction_row(uow_factory, posted) == (None, None, None, None)  # untouched
 
     def test_the_statement_shows_the_reversal_against_the_entry_it_undoes(
@@ -200,7 +200,7 @@ class TestAdjustingAPosting:
             None,
             posted,
             "the fee was waived",
-            "back-office",
+            CALLER,
         )
         assert _correction_row(uow_factory, posted) == (None, None, None, None)  # untouched
 
@@ -402,24 +402,15 @@ class TestWhatNoCorrectionMayDo:
         assert (_balance(client, ALICE), _balance(client, BOB), _balance(client, FEE)) == (1_000, 0, 0)
 
     @pytest.mark.parametrize("correct", [_reverse, _adjust], ids=["a reversal", "an adjustment"])
-    @pytest.mark.parametrize(
-        ("field", "blank", "refusal"),
-        [
-            ("reason", "   ", "must say why"),
-            ("requested_by", "  ", "must say who"),
-        ],
-    )
-    def test_a_correction_must_say_why_and_for_whom(
-        self, client, uow_factory, correct, field, blank, refusal
-    ) -> None:
+    def test_a_correction_must_say_why(self, client, uow_factory, correct) -> None:
         open_world(uow_factory)
         target = _transfer(client)
         correction_id = f"{uuid4()}:correction"
 
-        response = correct(client, target, operation_id=correction_id, **{field: blank})
+        response = correct(client, target, operation_id=correction_id, reason="   ")
 
         assert response.status_code == 422
-        assert refusal in response.json()["detail"]
+        assert "must say why" in response.json()["detail"]
         assert _balance(client, ALICE) == 875  # nothing moved
         # ... and nothing was recorded: the id is still free to correct with.
         assert correct(client, target, operation_id=correction_id).json()["result"] == "POSTED"
@@ -427,12 +418,10 @@ class TestWhatNoCorrectionMayDo:
     @pytest.mark.parametrize(
         "body",
         [
-            {"reason": "why", "requested_by": "who"},  # no operation id
-            {"operation_id": "t:reverse", "requested_by": "who"},  # no reason
-            {"operation_id": "t:reverse", "reason": "why"},  # no requester
-            {"operation_id": "bad id!", "reason": "why", "requested_by": "who"},
-            {"operation_id": "t:reverse", "reason": "x" * 501, "requested_by": "who"},
-            {"operation_id": "t:reverse", "reason": "why", "requested_by": "w" * 129},
+            {"reason": "why"},  # no operation id
+            {"operation_id": "t:reverse"},  # no reason
+            {"operation_id": "bad id!", "reason": "why"},
+            {"operation_id": "t:reverse", "reason": "x" * 501},
         ],
     )
     def test_a_reversal_that_is_not_well_formed_is_422(self, client, uow_factory, body) -> None:
@@ -447,25 +436,21 @@ class TestWhatNoCorrectionMayDo:
     @pytest.mark.parametrize(
         "body",
         [
-            {"reason": "why", "requested_by": "who", "lines": FEE_RETURNED},  # no operation id
-            {"operation_id": "t:adjust", "requested_by": "who", "lines": FEE_RETURNED},  # no reason
-            {"operation_id": "t:adjust", "reason": "why", "lines": FEE_RETURNED},  # no requester
-            {"operation_id": "bad id!", "reason": "why", "requested_by": "who", "lines": FEE_RETURNED},
-            {"operation_id": "t:adjust", "reason": "x" * 501, "requested_by": "who", "lines": FEE_RETURNED},
-            {"operation_id": "t:adjust", "reason": "why", "requested_by": "w" * 129, "lines": FEE_RETURNED},
-            {"operation_id": "t:adjust", "reason": "why", "requested_by": "who"},  # no lines
-            {"operation_id": "t:adjust", "reason": "why", "requested_by": "who", "lines": []},
-            {"operation_id": "t:adjust", "reason": "why", "requested_by": "who", "lines": FEE_RETURNED[:1]},
+            {"reason": "why", "lines": FEE_RETURNED},  # no operation id
+            {"operation_id": "t:adjust", "lines": FEE_RETURNED},  # no reason
+            {"operation_id": "bad id!", "reason": "why", "lines": FEE_RETURNED},
+            {"operation_id": "t:adjust", "reason": "x" * 501, "lines": FEE_RETURNED},
+            {"operation_id": "t:adjust", "reason": "why"},  # no lines
+            {"operation_id": "t:adjust", "reason": "why", "lines": []},
+            {"operation_id": "t:adjust", "reason": "why", "lines": FEE_RETURNED[:1]},
             {
                 "operation_id": "t:adjust",
                 "reason": "why",
-                "requested_by": "who",
                 "lines": [_leg("not a reference!", "DEBIT", 25), _leg(ALICE, "CREDIT", 25)],
             },
             {
                 "operation_id": "t:adjust",
                 "reason": "why",
-                "requested_by": "who",
                 "lines": [_leg(FEE, "DEBIT", 0), _leg(ALICE, "CREDIT", 25)],
             },
         ],
@@ -549,10 +534,11 @@ class TestTheDocumentedContract:
         for correction in ("reverse", "adjust"):
             operation = document["paths"][f"{OPERATIONS}/{{operation_id}}/{correction}"]["post"]
             assert operation["tags"] == ["operations"]
+            assert {"401", "403"} <= set(operation["responses"])  # who may call is part of the contract
         reversal = schemas["OperationReverseRequest"]["properties"]
-        assert set(reversal) == {"operation_id", "reason", "requested_by"}
+        assert set(reversal) == {"operation_id", "reason"}
         adjustment = schemas["OperationAdjustRequest"]["properties"]
-        assert set(adjustment) == {"operation_id", "reason", "requested_by", "lines"}
+        assert set(adjustment) == {"operation_id", "reason", "lines"}
         # The id's shape is the domain's own rule, documented once for every endpoint.
         assert reversal["operation_id"]["pattern"] == OPERATION_ID_PATTERN
         assert adjustment["operation_id"]["pattern"] == OPERATION_ID_PATTERN

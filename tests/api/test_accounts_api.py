@@ -1,7 +1,8 @@
 """The ledger's read API: authentication, status codes and response shapes.
 
-Every test goes through the real application: routers, the service-token
-check, the use cases and the real unit of work on the scratch database.
+Every test goes through the real application: routers, the authentication of
+the calling service, the use cases and the real unit of work on the scratch
+database. Who may call what is ``tests/api/test_authorization_api.py``.
 """
 
 import pytest
@@ -9,7 +10,7 @@ import pytest
 from app.application.ledger.post_journal import PostJournalCommand, PostJournalHandler
 from app.domain.ledger import Direction
 from tests.support.api import ACCOUNTS as API
-from tests.support.api import AUTH, TEST_SERVICE_TOKEN
+from tests.support.api import AUTH, TOKENS, as_service
 from tests.support.database import balance
 from tests.support.ledger import ALICE, BOB, CASH, line, operation
 from tests.support.world import open_world
@@ -45,18 +46,30 @@ class TestAuthentication:
         assert response.status_code == 401
         assert response.json() == {"detail": "invalid or missing service token"}
 
-    def test_a_token_that_only_differs_in_its_last_character_is_refused(self, client):
-        forged = TEST_SERVICE_TOKEN[:-1] + ("A" if TEST_SERVICE_TOKEN[-1] != "A" else "B")
+    @pytest.mark.parametrize("service", sorted(TOKENS))
+    def test_a_token_that_only_differs_in_its_last_character_is_refused(self, client, service):
+        """Close to a service's secret is not the service's secret."""
+        secret = TOKENS[service]
+        forged = secret[:-1] + ("A" if secret[-1] != "A" else "B")
 
         response = client.get(f"{API}/{ALICE}/balance", headers={"X-Service-Token": forged})
 
         assert response.status_code == 401
+        assert response.json() == {"detail": "invalid or missing service token"}
 
-    def test_the_token_is_never_echoed_back(self, client, uow_factory):
+    @pytest.mark.parametrize("service", sorted(TOKENS))
+    def test_no_service_secret_is_ever_echoed_back(self, client, uow_factory, service):
         open_world(uow_factory, {})
+        secret = TOKENS[service]
 
-        for response in (client.get(f"{API}/{ALICE}/balance", headers=AUTH), client.get(f"{API}/{ALICE}")):
-            assert TEST_SERVICE_TOKEN not in response.text
+        for headers in (as_service(service), AUTH, {}):
+            for response in (
+                client.get(f"{API}/{ALICE}/balance", headers=headers),
+                client.get(f"{API}/{ALICE}", headers=headers),
+                client.get("/openapi.json", headers=headers),
+                client.get("/api/v1/health/ready", headers=headers),
+            ):
+                assert secret not in response.text
 
 
 class TestStatusCodes:
