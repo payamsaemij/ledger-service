@@ -24,11 +24,13 @@ from app.infrastructure.db.engine import create_db_engine, create_session_factor
 from app.infrastructure.db.repositories.reconciliation import SqlAlchemyReconciliationQueries
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 from app.infrastructure.events.runtime import EventsRuntime, start_events_runtime
+from app.infrastructure.instrumentation import Instrumentation
 from app.infrastructure.logging import configure_logging
 from app.presentation.api.router import api_router
 from app.presentation.api.v1 import health
+from app.presentation.api.v1.instrumentation import router as instrumentation_router
 from app.presentation.error_handlers import register_exception_handlers
-from app.presentation.middleware import RequestIDMiddleware
+from app.presentation.middleware import RequestIDMiddleware, RequestMetricsMiddleware
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +41,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     engine = create_db_engine(settings)
     application.state.engine = engine
     application.state.session_factory = create_session_factory(engine)
+    application.state.instrumentation.watch_database(engine)
 
     def uow_factory() -> SqlAlchemyUnitOfWork:
         """A unit of work of the service's own (never of a request)."""
@@ -101,7 +104,9 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
             name="ledger-reconciliation",
         )
 
+    await application.state.instrumentation.start()
     yield
+    await application.state.instrumentation.stop()
 
     if reconciling is not None:
         # Before the engine goes: a reconciliation reads the database.
@@ -188,6 +193,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     application.add_middleware(RequestIDMiddleware)
+    instrumentation = Instrumentation()
+    application.state.instrumentation = instrumentation
+    application.add_middleware(RequestMetricsMiddleware, instrumentation=instrumentation)
+    application.include_router(instrumentation_router)
     # Root-level probes (the container health check hits /health/live); the
     # same endpoints and every business router are exposed under /api/v1.
     application.include_router(health.router)

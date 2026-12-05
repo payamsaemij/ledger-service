@@ -1,0 +1,271 @@
+"""The instrumentation, held to the metrics standard. The same file is in every service.
+
+Nothing of the platform is needed: the engine here is SQLite in memory, and the
+application is a small one with the service's own instrumentation on it.
+"""
+
+import asyncio
+import time
+
+import pytest
+from fastapi import APIRouter, FastAPI, HTTPException
+from fastapi.testclient import TestClient
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import IntegrityError, OperationalError
+
+from app.infrastructure import instrumentation as instrumentation_module
+from app.infrastructure.instrumentation import (
+    OTHER,
+    UNMATCHED,
+    Instrumentation,
+    kind_of,
+    method_of,
+    route_of,
+    status_class,
+)
+from app.presentation.api.v1.instrumentation import router as metrics_router
+from app.presentation.middleware import RequestMetricsMiddleware
+from tests.support.metrics import assert_beside_the_standard, sample, samples
+
+THING = "/api/v1/things/{thing_id}"
+
+
+def _of(route: str) -> dict[str, str]:
+    return {"method": "GET", "route": route, "status": "2xx"}
+
+
+def an_application() -> tuple[FastAPI, Instrumentation]:
+    """A small application with the service's instrumentation on it, and a database it watches."""
+    instrumentation = Instrumentation()
+    application = FastAPI()
+    application.state.instrumentation = instrumentation
+    application.add_middleware(RequestMetricsMiddleware, instrumentation=instrumentation)
+    application.include_router(metrics_router)
+    application.state.database = create_engine("sqlite://")
+    instrumentation.watch_database(application.state.database)
+    inner = APIRouter(prefix="/api/v1")
+
+    @inner.get("/things/{thing_id}")
+    def read(thing_id: str) -> dict[str, str]:
+        return {"thing_id": thing_id}
+
+    @inner.get("/refused")
+    def refused() -> dict[str, str]:
+        raise HTTPException(status_code=409, detail="refused")
+
+    @inner.get("/broken")
+    def broken() -> dict[str, str]:
+        raise RuntimeError("a bug in the service")
+
+    application.include_router(inner)
+    return application, instrumentation
+
+
+@pytest.fixture()
+def client() -> TestClient:
+    application, _ = an_application()
+    return TestClient(application, raise_server_exceptions=False)
+
+
+# --- requests ---
+
+
+def test_a_request_is_counted_under_its_declared_route_never_its_path(client):
+    client.get("/api/v1/things/cust-4711")
+    client.get("/api/v1/things/cust-4711")
+    body = client.get("/metrics").text
+    counted = sample(body, "http_requests", method="GET", route=THING, status="2xx")
+    assert (counted, sample(body, "http_requests_in_flight")) == (2, 0)
+    assert "cust-4711" not in body
+
+
+def test_a_refusal_and_a_failure_are_told_apart(client):
+    client.get("/api/v1/refused")
+    client.get("/api/v1/broken")
+    body = client.get("/metrics").text
+    refused = sample(body, "http_requests", method="GET", route="/api/v1/refused", status="4xx")
+    failed = sample(body, "http_requests", method="GET", route="/api/v1/broken", status="5xx")
+    assert (refused, failed) == (1, 1)
+
+
+def test_a_request_outside_every_route_is_unmatched_and_a_scrape_is_not_counted(client):
+    client.get("/nowhere/customer-42")
+    body = client.get("/metrics").text
+    assert sample(body, "http_requests", method="GET", route=UNMATCHED, status="4xx") == 1
+    assert "customer-42" not in body
+    assert not any(labels.get("route") == "/metrics" for _, labels, _ in samples(body))
+
+
+def test_a_method_from_nowhere_is_other(client):
+    client.request("PROPFIND", "/api/v1/things/1")
+    body = client.get("/metrics").text
+    assert "PROPFIND" not in body
+    others = [labels for name, labels, _ in samples(body) if name == "http_requests"]
+    assert [label["method"] for label in others] == [OTHER]
+    assert others[0]["status"] == "4xx"
+
+
+def test_the_duration_is_a_histogram(client):
+    client.get("/api/v1/things/1")
+    body = client.get("/metrics").text
+    # The buckets count up to it: the last one holds every request so far.
+    every = sample(body, "http_request_duration_seconds", le="+Inf", **_of(THING))
+    # And the count: a sample of the histogram with nothing but the request's own labels.
+    counted = [
+        value
+        for name, labels, value in samples(body)
+        if name == "http_request_duration_seconds" and labels == _of(THING)
+    ]
+    assert (every, counted) == (1, [1])
+
+
+# --- the whole answer ---
+
+
+def test_what_the_endpoint_answers(client):
+    client.get("/api/v1/things/1")
+    engine = client.app.state.database
+    with engine.connect() as connection:
+        connection.execute(text("SELECT 1"))
+    with pytest.raises(OperationalError):
+        with engine.connect() as connection:
+            connection.execute(text("SELECT * FROM no_such_table"))
+    answer = client.get("/metrics")
+    assert answer.status_code == 200
+    assert answer.headers["content-type"] == CONTENT_TYPE_LATEST
+    assert_beside_the_standard(answer.text)
+    assert sample(answer.text, "db_errors") == 1
+
+
+def test_a_quiet_database_still_shows_its_zero(client):
+    body = client.get("/metrics").text
+    assert sample(body, "db_errors") == 0
+    assert sample(body, "db_pool_connections", state="idle") == 0
+    assert sample(body, "db_pool_connections", state="in_use") == 0
+
+
+def test_two_applications_never_mix_their_counts():
+    first = TestClient(an_application()[0])
+    second = TestClient(an_application()[0])
+    first.get("/api/v1/things/1")
+    asked = dict(method="GET", route=THING, status="2xx")
+    assert sample(first.get("/metrics").text, "http_requests", **asked) == 1
+    # The second has heard nothing: its HELP lines are there, and not one reading.
+    assert sample(second.get("/metrics").text, "http_requests", **asked) is None
+
+
+def test_the_published_contract_does_not_change():
+    application, _ = an_application()
+    assert "/metrics" not in application.openapi()["paths"]
+
+
+def test_a_broken_instrumentation_never_breaks_a_request(monkeypatch):
+    class Broken:
+        def labels(self, *values):
+            raise ValueError("the instrumentation is broken")
+
+    complaints: list[tuple] = []
+    # Asked of the logger itself: a suite's logging state, alembic's say, is none
+    # of this test's business.
+    monkeypatch.setattr(instrumentation_module.logger, "exception", lambda *said: complaints.append(said))
+    application, instrumentation = an_application()
+    instrumentation.requests = Broken()
+    with TestClient(application, raise_server_exceptions=False) as client:
+        assert client.get("/api/v1/things/1").status_code == 200
+        assert client.get("/api/v1/things/1").status_code == 200
+    assert len(complaints) == 1
+
+
+# --- the database ---
+
+
+def test_statements_are_timed_by_their_kind_and_failures_are_counted(tmp_path):
+    instrumentation = Instrumentation()
+    # In a file, so that its pool keeps an account of its connections, as the
+    # service's pool does; SQLite in memory keeps none.
+    engine = create_engine(f"sqlite:///{tmp_path / 'statements.db'}")
+    instrumentation.watch_database(engine)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE thing (id INTEGER PRIMARY KEY)"))
+        connection.execute(text("INSERT INTO thing (id) VALUES (1)"))
+    with engine.connect() as connection:
+        connection.execute(text("SELECT id FROM thing"))
+        held = generate_latest(instrumentation.registry).decode()
+    # While a request holds a connection, the pool says so.
+    pool_then = (sample(held, "db_pool_connections", state="in_use"), sample(held, "db_pool_connections", state="idle"))
+    assert pool_then == (1, 0)
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(text("INSERT INTO thing (id) VALUES (1)"))
+    with pytest.raises(OperationalError):
+        with engine.connect() as connection:
+            connection.execute(text("SELECT id FROM no_such_table"))
+
+    body = generate_latest(instrumentation.registry).decode()
+    counted = {
+        labels["kind"]: value
+        for name, labels, value in samples(body)
+        if name == "db_statement_duration_seconds" and set(labels) == {"kind"}
+    }
+    # Only what succeeded is timed: a failed statement is counted, not timed.
+    assert counted == {"select": 1, "insert": 1, "other": 1}
+    assert sample(body, "db_errors") == 2
+    pool = [labels for name, labels, _ in samples(body) if name == "db_pool_connections"]
+    assert {state["state"] for state in pool} == {"idle", "in_use"}
+
+
+# --- the event loop ---
+
+
+def test_the_event_loop_is_watched_while_the_application_runs(monkeypatch):
+    monkeypatch.setattr(instrumentation_module, "LOOP_SAMPLE_SECONDS", 0.01)
+    instrumentation = Instrumentation()
+
+    async def scenario() -> None:
+        await instrumentation.start()
+        await instrumentation.start()  # one watcher, not two
+        await asyncio.sleep(0.03)
+        time.sleep(0.05)  # something blocks the loop
+        await asyncio.sleep(0.03)
+        assert len(asyncio.all_tasks()) == 2  # this one and the watcher
+        await instrumentation.stop()
+
+    asyncio.run(scenario())
+    body = generate_latest(instrumentation.registry).decode()
+    lag = sample(body, "python_event_loop_lag_seconds")
+    assert lag >= 0.04
+    assert instrumentation._loop_watcher is None
+
+
+# --- the names of things ---
+
+
+def test_kinds_methods_and_classes():
+    assert kind_of("SELECT 1") == "select"
+    assert kind_of("  insert INTO t (a) VALUES (1)") == "insert"
+    assert kind_of("WITH x AS (SELECT 1) SELECT * FROM x") == OTHER
+    assert kind_of(None) == OTHER
+    assert kind_of("") == OTHER
+    assert [status_class(code) for code in (201, 307, 404, 503, 600)] == [
+        "2xx",
+        "3xx",
+        "4xx",
+        "5xx",
+        OTHER,
+    ]
+    assert method_of({"method": "get"}) == "GET"
+    assert method_of({"method": "PROPFIND"}) == OTHER
+    assert method_of({}) == OTHER
+
+
+def test_a_route_is_named_with_the_prefix_of_its_routers():
+    class Declared:
+        path = "/things/{thing_id}"
+
+    named = route_of({"route": Declared(), "path": "/api/v1/things/42"})
+    assert named == "/api/v1/things/{thing_id}"
+    assert route_of({"route": Declared(), "path": "/things/42"}) == "/things/{thing_id}"
+    assert route_of({"route": Declared(), "path": "/api/v1/things"}) == "/things/{thing_id}"
+    assert route_of({"path": "/anywhere/42"}) == UNMATCHED
+    assert route_of({}) == UNMATCHED
