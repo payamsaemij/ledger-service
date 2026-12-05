@@ -763,6 +763,14 @@ database is down, which is when it matters. A metric that depends on the
 report is absent until a reconciliation has completed in the process, never
 exported as zero.
 
+Beside it, `GET /metrics` answers what every service of the platform answers:
+the technical metrics of the platform's metrics standard
+(`banking-observability`, `docs/standards/metrics.md`) — requests, statements,
+the pool, the garbage collector, the event loop and the process. It needs no
+token, because it says nothing of the bank. The two stay apart: what Prometheus
+reads of the ledger's business stays behind `metrics:read`, and a scrape of
+`/api/v1/metrics` is counted like any other request, not passed over.
+
 ### What to alert on
 
 - `ledger_reconciliation_violations` above zero for any check: the books
