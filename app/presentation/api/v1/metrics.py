@@ -1,10 +1,13 @@
 """The metrics endpoint: the operational state in the Prometheus text format.
 
 Internal service API: it takes ``metrics:read`` like no other endpoint
-(see ``app.presentation.deps.require``), because what it exports — how many
-postings were refused, how much money waits in transit — is the bank's
+(see ``app.presentation.deps.require``), because what it exports — how much
+money waits in transit, what the reconciliation found — is the bank's
 business. A scraper gets a credential of its own with that scope and
-nothing else, and sends it as the ``X-Service-Token`` header.
+nothing else, and sends it as the ``X-Service-Token`` header. How many
+operations the ledger answered, and with what outcome, is not here: it is
+counted as each one is answered and read from ``/metrics``, open on the
+loopback like every service's.
 
 The answer is assembled from what the service remembers and never touches
 the database, so it is served while the database is down — when it is

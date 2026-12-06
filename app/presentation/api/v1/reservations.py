@@ -20,7 +20,7 @@ from app.application.ledger.commands.capture_reservation import (
 )
 from app.application.ledger.commands.release_reservation import ReleaseReservationHandler
 from app.application.ledger.commands.reserve_funds import ReserveFundsCommand, ReserveFundsHandler
-from app.application.ledger.ports import UnitOfWork
+from app.application.ledger.ports import PostingMetrics, UnitOfWork
 from app.application.ledger.posting import PostingVerdict
 from app.application.ledger.queries.get_reservation import GetReservationHandler
 from app.domain.ledger import AccountReference, Money, OperationId
@@ -29,6 +29,7 @@ from app.presentation.deps import (
     ACCESS_REFUSALS,
     Scope,
     authenticate_service,
+    get_posting_metrics,
     get_uow,
     parse_journal_line,
     require,
@@ -105,6 +106,7 @@ def capture_reservation(
     payload: ReservationCaptureRequest,
     response: Response,
     uow: UnitOfWork = Depends(get_uow),
+    metrics: PostingMetrics = Depends(get_posting_metrics),
 ) -> CaptureRead:
     """Take held funds by posting one balanced journal entry.
 
@@ -113,7 +115,7 @@ def capture_reservation(
     nothing again.
     """
     lines = tuple(parse_journal_line(request) for request in payload.lines)
-    result = CaptureReservationHandler(uow).handle(
+    result = CaptureReservationHandler(uow, metrics=metrics).handle(
         CaptureReservationCommand(reservation_id, lines)
     )
     response.status_code = (

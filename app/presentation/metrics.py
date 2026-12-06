@@ -7,6 +7,11 @@ never waits on the database — and still answers while the database is down,
 which is when the metrics matter most. The report is at most one
 reconciliation interval old; what an operator wants right now is the
 reconciliation endpoint's.
+
+What this says is what the reconciliation found and where money waits. How
+many operations the ledger answered, and with what outcome, is counted as
+each one is answered (``app.infrastructure.application_metrics``) and read
+from ``/metrics`` with the metrics every service answers.
 """
 
 from collections.abc import Iterable, Mapping
@@ -20,11 +25,8 @@ from app.infrastructure.events.consumer import LagSample
 #: What the Prometheus text format is served as.
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
-#: The outcomes a posting can have: one metric series for each, always
-#: present, so an absent series is never mistaken for zero.
-POSTING_OUTCOMES = ("POSTED", "INSUFFICIENT_FUNDS", "ACCOUNT_INELIGIBLE")
-
-#: The reasons a message can be given up on, likewise.
+#: The reasons a message can be given up on: one metric series for each,
+#: always present, so an absent series is never mistaken for zero.
 DEAD_LETTER_REASONS = tuple(failure.value for failure in Failure)
 
 
@@ -133,15 +135,6 @@ def _of_the_report(report: ReconciliationReport) -> list[Metric]:
             "How long the last reconciliation took.",
             "gauge",
             (({}, report.took_seconds),),
-        ),
-        Metric(
-            "ledger_posting_operations_total",
-            "Posting operations recorded, by what the ledger decided. Never decreases.",
-            "counter",
-            tuple(
-                ({"outcome": outcome}, counts.posting_operations.get(outcome, 0))
-                for outcome in POSTING_OUTCOMES
-            ),
         ),
         Metric(
             "ledger_accounts",

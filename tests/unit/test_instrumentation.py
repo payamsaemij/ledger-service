@@ -123,6 +123,38 @@ def test_the_duration_is_a_histogram(client):
 # --- the whole answer ---
 
 
+def _refused(body: str, application: dict[str, frozenset[str]] | None = None) -> str:
+    """What the rule says of an answer it refuses."""
+    with pytest.raises(AssertionError) as refused:
+        assert_beside_the_standard(body, application)
+    return str(refused.value)
+
+
+def test_the_rule_lets_through_what_is_declared_and_refuses_the_rest(client):
+    """The rule every service is held by, tried on answers built to break it."""
+    client.get("/api/v1/things/1")
+    with client.app.state.database.connect() as connection:
+        connection.execute(text("SELECT 1"))  # the two histograms have a reading each
+    whole = client.get("/metrics").text
+    own = {"ledger_posting_operations": frozenset({"outcome"})}
+    counted = whole + 'ledger_posting_operations_total{outcome="POSTED"} 1.0\n'
+
+    assert_beside_the_standard(whole)
+    assert_beside_the_standard(counted, own)
+
+    # A metric nobody declared, and one declared but not answered.
+    assert "is not a metric of the standard" in _refused(counted)
+    assert "not exposed: ['ledger_posting_operations']" in _refused(whole, own)
+    # A metric of the standard that is missing.
+    without = "".join(line for line in whole.splitlines(True) if not line.startswith("db_errors"))
+    assert "not exposed: ['db_errors']" in _refused(without)
+    # A label beyond the ones declared, on a metric of the service's own and on one of the standard.
+    labelled = whole + 'ledger_posting_operations_total{outcome="POSTED",account="42"} 1.0\n'
+    stray = whole + 'http_requests_total{method="GET",route="/x",status="2xx",customer="42"} 1.0\n'
+    assert "carries ['account']" in _refused(labelled, own)
+    assert "carries ['customer']" in _refused(stray)
+
+
 def test_what_the_endpoint_answers(client):
     client.get("/api/v1/things/1")
     engine = client.app.state.database
@@ -174,6 +206,20 @@ def test_a_broken_instrumentation_never_breaks_a_request(monkeypatch):
     with TestClient(application, raise_server_exceptions=False) as client:
         assert client.get("/api/v1/things/1").status_code == 200
         assert client.get("/api/v1/things/1").status_code == 200
+    assert len(complaints) == 1
+
+
+def test_the_services_own_readings_are_kept_under_the_same_rule(monkeypatch):
+    complaints: list[tuple] = []
+    monkeypatch.setattr(instrumentation_module.logger, "exception", lambda *said: complaints.append(said))
+    _, instrumentation = an_application()
+    kept: list[str] = []
+
+    instrumentation.record(kept.append, "posted")
+    instrumentation.record(lambda: 1 / 0)  # a reading of the service's own that is broken
+    instrumentation.record(lambda: 1 / 0)
+
+    assert kept == ["posted"]
     assert len(complaints) == 1
 
 

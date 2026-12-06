@@ -19,6 +19,7 @@ from app.application.ledger.maintenance.reconcile import (
     ReconcileLedgerHandler,
     ReconciliationState,
 )
+from app.infrastructure.application_metrics import PostingCounters
 from app.infrastructure.config import Settings
 from app.infrastructure.db.engine import create_db_engine, create_session_factory
 from app.infrastructure.db.repositories.reconciliation import SqlAlchemyReconciliationQueries
@@ -195,6 +196,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.add_middleware(RequestIDMiddleware)
     instrumentation = Instrumentation()
     application.state.instrumentation = instrumentation
+    application.state.posting_metrics = PostingCounters(instrumentation)
     application.add_middleware(RequestMetricsMiddleware, instrumentation=instrumentation)
     application.include_router(instrumentation_router)
     # Root-level probes (the container health check hits /health/live); the

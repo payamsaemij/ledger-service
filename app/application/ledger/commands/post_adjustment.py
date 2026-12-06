@@ -34,12 +34,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from app.application.ledger.corrections import posted_entry_of, unreversed
-from app.application.ledger.ports import UnitOfWork
+from app.application.ledger.ports import PostingMetrics, UnitOfWork
 from app.application.ledger.posting import (
     PostingResult,
     post_under_locks,
     recorded_outcome,
     replay_outcome,
+    tell,
 )
 from app.domain.ledger import JournalEntry, JournalLine, OperationId, RequestFingerprint
 
@@ -58,10 +59,16 @@ class PostAdjustmentCommand:
 class PostAdjustmentHandler:
     """Posts one adjustment of an earlier entry, idempotently per ``operation_id``."""
 
-    def __init__(self, uow: UnitOfWork) -> None:
+    def __init__(self, uow: UnitOfWork, *, metrics: PostingMetrics | None = None) -> None:
         self._uow = uow
+        self._metrics = metrics
 
     def handle(self, command: PostAdjustmentCommand) -> PostingResult:
+        result = self._adjust(command)
+        tell(self._metrics, result.verdict, replayed=result.replayed)
+        return result
+
+    def _adjust(self, command: PostAdjustmentCommand) -> PostingResult:
         fingerprint = RequestFingerprint.of_adjustment(
             command.adjusts_operation_id, command.lines
         )

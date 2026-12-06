@@ -5,6 +5,7 @@ The same file is in every service: it is how each one is held to the standard
 """
 
 import re
+from collections.abc import Mapping
 
 #: Every metric of the standard, by the name its samples share once their
 #: suffix is taken off (``_total``, ``_created``, ``_bucket``, ``_sum``,
@@ -72,15 +73,24 @@ def sample(body: str, family: str, **labels: str) -> float | None:
     return None
 
 
-def assert_beside_the_standard(body: str) -> None:
-    """Every metric of the standard is in the answer, and none has a label beyond its own."""
+def assert_beside_the_standard(
+    body: str, application: Mapping[str, frozenset[str]] | None = None
+) -> None:
+    """Every metric of the standard is in the answer, and none has a label beyond its own.
+
+    ``application`` is what else the service exposes — what the standard lets
+    it count of its own work, each metric with the labels it may carry, as the
+    service's ``tests/support/application_metrics.py`` lists them. Those are
+    held to the same two rules; nothing else may be in the answer.
+    """
+    expected = {**STANDARD_METRICS, **(application or {})}
     found: dict[str, set[str]] = {}
     for family, labels, _ in samples(body):
-        assert family in STANDARD_METRICS, f"{family} is not a metric of the standard"
+        assert family in expected, f"{family} is not a metric of the standard"
         found.setdefault(family, set()).update(labels)
-    missing = sorted(set(STANDARD_METRICS) - set(found))
+    missing = sorted(set(expected) - set(found))
     assert not missing, f"not exposed: {missing}"
     for family, labels in found.items():
-        allowed = STANDARD_METRICS[family] | ({"le"} if family in _HISTOGRAMS else set())
+        allowed = expected[family] | ({"le"} if family in _HISTOGRAMS else set())
         beyond = sorted(labels - allowed)
         assert not beyond, f"{family} carries {beyond}, which the standard does not list"

@@ -23,7 +23,7 @@ corrects the request and uses the same operation id.
 from dataclasses import dataclass
 
 from app.application.ledger.commands.post_journal import PostJournalCommand, PostJournalHandler
-from app.application.ledger.ports import UnitOfWork
+from app.application.ledger.ports import PostingMetrics, UnitOfWork
 from app.application.ledger.posting import PostingResult
 from app.domain.ledger import OperationId
 from app.domain.ledger.journal.booking import Posting
@@ -40,8 +40,8 @@ class PostOperationCommand:
 class PostOperationHandler:
     """Books one of the bank's operations, idempotently per ``operation_id``."""
 
-    def __init__(self, uow: UnitOfWork) -> None:
-        self._post_journal = PostJournalHandler(uow)
+    def __init__(self, uow: UnitOfWork, *, metrics: PostingMetrics | None = None) -> None:
+        self._post_journal = PostJournalHandler(uow, metrics=metrics)
 
     def handle(self, command: PostOperationCommand) -> PostingResult:
         posting = command.posting

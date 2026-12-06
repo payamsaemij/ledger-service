@@ -35,7 +35,6 @@ EXPORTED = {
     "ledger_reconciliation_violations",
     "ledger_reconciliation_last_run_timestamp_seconds",
     "ledger_reconciliation_last_run_duration_seconds",
-    "ledger_posting_operations_total",
     "ledger_accounts",
     "ledger_journal_entries",
     "ledger_outbox_events_pending",
@@ -112,9 +111,6 @@ def test_a_healthy_ledger_exports_no_violation_and_what_it_holds(client, uow_fac
 
     assert {name.split("{")[0] for name in series} == EXPORTED
     assert all(_violations(series, check) == 0 for check in CHECKS)
-    assert series['ledger_posting_operations_total{outcome="POSTED"}'] == 1  # the funding entry
-    assert series['ledger_posting_operations_total{outcome="INSUFFICIENT_FUNDS"}'] == 0
-    assert series['ledger_posting_operations_total{outcome="ACCOUNT_INELIGIBLE"}'] == 0
     assert (series["ledger_accounts"], series["ledger_journal_entries"]) == (7, 1)
     assert series["ledger_outbox_events_pending"] == 0
     assert asked_at <= series["ledger_reconciliation_last_run_timestamp_seconds"] <= time.time()
@@ -138,17 +134,6 @@ def test_a_broken_rule_is_exported_under_its_check(client, uow_factory, maintena
         for check in CHECKS
         if check not in (BALANCE_PROJECTION, TRIAL_BALANCE)
     )
-
-
-def test_a_refused_posting_is_exported_under_its_reason(client, uow_factory) -> None:
-    open_world(uow_factory)
-    too_big = client.post(OPERATIONS, json={**TRANSFER, "amount": 10_000_000}, headers=AUTH)
-    assert too_big.json()["result"] == "INSUFFICIENT_FUNDS"
-
-    series = _reconciled(client)
-
-    assert series['ledger_posting_operations_total{outcome="POSTED"}'] == 1  # the funding entry
-    assert series['ledger_posting_operations_total{outcome="INSUFFICIENT_FUNDS"}'] == 1
 
 
 def test_what_waits_is_exported(client, uow_factory, session_factory) -> None:

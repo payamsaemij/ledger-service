@@ -9,6 +9,9 @@ event use cases in ``app.application.ledger.events.ports``.
 Reconciliation asks questions that reach across every table of the ledger
 at once, so it has a port of its own (``ReconciliationQueries``): read-only,
 one question at a time, locking nothing.
+
+What the ledger counts of the answers it gave is told to a third
+(``PostingMetrics``): never read back, and never able to change an answer.
 """
 
 from collections.abc import Mapping
@@ -223,6 +226,24 @@ class ReconciliationQueries(Protocol):
     def counts(self) -> LedgerCounts: ...
 
 
+class PostingMetrics(Protocol):
+    """What the ledger counts of the postings it answers.
+
+    Told once for every operation a write use case answers, once its answer
+    is final: the outcome was committed, or it was read from the record of an
+    earlier request. Never told for a request that raised — nothing was
+    recorded for it, and what the ledger refused before recording is the
+    request log's to say. What keeps the count must not raise: a posting is
+    answered whatever its counter did.
+    """
+
+    def counted(self, outcome: str) -> None:
+        """One more operation answered with ``outcome`` — a value of
+        ``PostingVerdict``, or ``DUPLICATE`` for a request answered from the
+        record of an earlier one."""
+        ...
+
+
 __all__ = [
     "Backlogs",
     "ConcurrentUpdateError",
@@ -230,6 +251,7 @@ __all__ = [
     "LedgerCounts",
     "OperationAlreadyRecordedError",
     "OperationLinkGaps",
+    "PostingMetrics",
     "ProjectionGap",
     "ProvisioningGaps",
     "ReconciliationQueries",
