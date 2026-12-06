@@ -727,7 +727,7 @@ settled by it.
 
 `GET /api/v1/metrics` exports the operational state in the Prometheus text
 format. Like every endpoint it requires a secret, because what it exports —
-how many postings were refused, how much money waits in transit — is the
+how much money waits in transit, what the reconciliation found — is the
 bank's business. The scraper is given a credential of its own, holding
 `metrics:read` and nothing else, so it can do no harm if it leaks; the
 scrape sends it as the `X-Service-Token` header (a custom header in the
@@ -739,7 +739,6 @@ scraper's configuration, or a proxy in front that adds it).
 | `ledger_reconciliation_last_run_timestamp_seconds` | when the ledger was last reconciled |
 | `ledger_reconciliation_last_run_duration_seconds` | how long that took |
 | `ledger_reconciliation_failed_runs_total` | reconciliations this process could not finish |
-| `ledger_posting_operations_total{outcome}` | posting operations recorded: `POSTED`, `INSUFFICIENT_FUNDS` or `ACCOUNT_INELIGIBLE` |
 | `ledger_outbox_events_pending` | events the ledger recorded and the broker has not taken |
 | `ledger_outbox_events_pending_for_seconds` | how long the oldest of them has waited |
 | `ledger_outbox_events_abandoned` | events set aside until an operator re-queues them |
@@ -766,10 +765,25 @@ exported as zero.
 Beside it, `GET /metrics` answers what every service of the platform answers:
 the technical metrics of the platform's metrics standard
 (`banking-observability`, `docs/standards/metrics.md`) — requests, statements,
-the pool, the garbage collector, the event loop and the process. It needs no
-token, because it says nothing of the bank. The two stay apart: what Prometheus
-reads of the ledger's business stays behind `metrics:read`, and a scrape of
-`/api/v1/metrics` is counted like any other request, not passed over.
+the pool, the garbage collector, the event loop and the process — and one
+metric of the ledger's own, which the same standard lets it count:
+
+| Metric | What it says |
+|---|---|
+| `ledger_posting_operations_total{outcome}` | operations the ledger answered: `POSTED`, `INSUFFICIENT_FUNDS`, `ACCOUNT_INELIGIBLE` or `DUPLICATE` |
+
+It is told as each answer is final — the outcome committed, or read from the
+record of an earlier request — so it is a moment old at most, and there from
+the first scrape, at zero. A request sent again under a recorded operation id
+is one `DUPLICATE`, never a second posting or a second refusal. A request
+refused before anything is recorded (a `4xx`) counts for nothing here: the
+HTTP metric has it. The two refusals are outcomes and not errors — an error
+rate is `5xx` answers and `db_errors_total`, never them.
+
+`/metrics` needs no token: it says how many, never who or how much. What says
+how much stays behind `metrics:read`. A restart begins the count again, which
+Prometheus reads as a reset. A scrape of `/metrics` is not counted as a
+request, and a scrape of `/api/v1/metrics` is counted like any other.
 
 ### What to alert on
 
@@ -925,7 +939,7 @@ uv run pytest tests/api       # the real application
 |---|---|---|
 | `tests/unit/domain` | the rules of money, the journal, the account, the hold, the correction | nothing |
 | `tests/unit/application` | each use case — its idempotency, its refusals — and the event handler and delivery policy, over in-memory ports | nothing |
-| `tests/unit/infrastructure`, `tests/unit/presentation` | the Kafka adapters, the wire envelope, the metrics text, the settings' fail-fast rules, the log | nothing |
+| `tests/unit/infrastructure`, `tests/unit/presentation` | the Kafka adapters, the wire envelope, the ledger's own counters, the metrics text, the settings' fail-fast rules, the log | nothing |
 | `tests/integration` | what only PostgreSQL gives: constraints, triggers, row locks under real parallelism, one transaction per posting, the event tables, dead letters; and the Kafka adapters against a real broker | PostgreSQL; Kafka for one module |
 | `tests/api` | every endpoint through the real application: status codes, shapes, authorization, validation, failures, and the published contracts | PostgreSQL |
 

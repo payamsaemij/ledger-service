@@ -45,7 +45,7 @@ from app.application.ledger.commands.post_operation import (
     PostOperationHandler,
 )
 from app.application.ledger.commands.reverse_entry import ReverseEntryCommand, ReverseEntryHandler
-from app.application.ledger.ports import UnitOfWork
+from app.application.ledger.ports import PostingMetrics, UnitOfWork
 from app.application.ledger.queries.get_operation import GetOperationHandler
 from app.domain.ledger import (
     Currency,
@@ -63,6 +63,7 @@ from app.presentation.deps import (
     ACCESS_REFUSALS,
     Scope,
     authenticate_service,
+    get_posting_metrics,
     get_uow,
     parse_account_reference,
     parse_journal_line,
@@ -95,6 +96,7 @@ def post_operation(
     payload: OperationPostRequest,
     service: Service = Depends(authenticate_service),
     uow: UnitOfWork = Depends(get_uow),
+    metrics: PostingMetrics = Depends(get_posting_metrics),
 ) -> OperationResultRead:
     """Post one of the bank's operations under your own operation id.
 
@@ -109,7 +111,7 @@ def post_operation(
     """
     refuse_unless(service, WRITE_SCOPE_OF[PostingKind(payload.type)])
     with _a_reused_operation_id_is_a_refusal():
-        result = PostOperationHandler(uow).handle(
+        result = PostOperationHandler(uow, metrics=metrics).handle(
             PostOperationCommand(OperationId(payload.operation_id), _posting(payload))
         )
     return to_operation_result(result)
@@ -143,6 +145,7 @@ def reverse_operation(
     payload: OperationReverseRequest,
     service: Service = Depends(require(Scope.CORRECTIONS_WRITE)),
     uow: UnitOfWork = Depends(get_uow),
+    metrics: PostingMetrics = Depends(get_posting_metrics),
 ) -> OperationResultRead:
     """Undo, in full, the entry posted under ``operation_id``.
 
@@ -155,7 +158,7 @@ def reverse_operation(
     """
     _require_scope_of_the_corrected_entry(service, uow, operation_id)
     with _a_reused_operation_id_is_a_refusal():
-        result = ReverseEntryHandler(uow).handle(
+        result = ReverseEntryHandler(uow, metrics=metrics).handle(
             ReverseEntryCommand(
                 operation_id=OperationId(payload.operation_id),
                 target_operation_id=parse_operation_id(operation_id),
@@ -172,6 +175,7 @@ def adjust_operation(
     payload: OperationAdjustRequest,
     service: Service = Depends(require(Scope.CORRECTIONS_WRITE)),
     uow: UnitOfWork = Depends(get_uow),
+    metrics: PostingMetrics = Depends(get_posting_metrics),
 ) -> OperationResultRead:
     """Correct part of the entry posted under ``operation_id`` with a new entry.
 
@@ -182,7 +186,7 @@ def adjust_operation(
     """
     _require_scope_of_the_corrected_entry(service, uow, operation_id)
     with _a_reused_operation_id_is_a_refusal():
-        result = PostAdjustmentHandler(uow).handle(
+        result = PostAdjustmentHandler(uow, metrics=metrics).handle(
             PostAdjustmentCommand(
                 operation_id=OperationId(payload.operation_id),
                 adjusts_operation_id=parse_operation_id(operation_id),

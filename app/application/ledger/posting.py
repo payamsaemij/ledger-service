@@ -20,7 +20,7 @@ from uuid import UUID
 
 from app.application.ledger.exceptions import OperationAlreadyRecordedError
 from app.application.ledger.expiry import expire_due_holds
-from app.application.ledger.ports import UnitOfWork
+from app.application.ledger.ports import PostingMetrics, UnitOfWork
 from app.domain.ledger import (
     AccountNotProvisionedError,
     AccountReference,
@@ -167,6 +167,17 @@ def outcome_of(operation: PostingOperation, *, replayed: bool) -> PostingResult:
         detail=operation.rejection_detail,
         replayed=replayed,
     )
+
+
+def tell(metrics: PostingMetrics | None, verdict: PostingVerdict, *, replayed: bool) -> None:
+    """Tell the counters how one operation was answered; with no counters, nothing is told.
+
+    A request answered from the record of an earlier one is one ``DUPLICATE``,
+    whatever outcome that record holds: the operation was counted when it was
+    first answered, and is not counted again as posted or as refused.
+    """
+    if metrics is not None:
+        metrics.counted(PostingVerdict.DUPLICATE.value if replayed else verdict.value)
 
 
 def _rejection_reason_for(error: Exception) -> RejectionReason:

@@ -48,12 +48,13 @@ from app.application.ledger.corrections import (
     require_no_open_adjustments,
     unreversed,
 )
-from app.application.ledger.ports import UnitOfWork
+from app.application.ledger.ports import PostingMetrics, UnitOfWork
 from app.application.ledger.posting import (
     PostingResult,
     post_under_locks,
     recorded_outcome,
     replay_outcome,
+    tell,
 )
 from app.domain.ledger import JournalEntry, OperationId, RequestFingerprint
 
@@ -71,10 +72,16 @@ class ReverseEntryCommand:
 class ReverseEntryHandler:
     """Reverses a posted entry in full, once."""
 
-    def __init__(self, uow: UnitOfWork) -> None:
+    def __init__(self, uow: UnitOfWork, *, metrics: PostingMetrics | None = None) -> None:
         self._uow = uow
+        self._metrics = metrics
 
     def handle(self, command: ReverseEntryCommand) -> PostingResult:
+        result = self._reverse(command)
+        tell(self._metrics, result.verdict, replayed=result.replayed)
+        return result
+
+    def _reverse(self, command: ReverseEntryCommand) -> PostingResult:
         fingerprint = RequestFingerprint.of_reversal(command.target_operation_id)
 
         with self._uow as uow:

@@ -12,8 +12,8 @@ from uuid import UUID
 
 from app.application.ledger.exceptions import OperationAlreadyRecordedError
 from app.application.ledger.expiry import expire_due_holds
-from app.application.ledger.ports import UnitOfWork
-from app.application.ledger.posting import PostingVerdict
+from app.application.ledger.ports import PostingMetrics, UnitOfWork
+from app.application.ledger.posting import PostingVerdict, tell
 from app.domain.ledger import (
     AccountNotProvisionedError,
     CaptureExceedsHoldError,
@@ -65,11 +65,19 @@ class CaptureResult:
 class CaptureReservationHandler:
     """Takes held funds by posting a journal entry, once per reservation."""
 
-    def __init__(self, uow: UnitOfWork) -> None:
+    def __init__(self, uow: UnitOfWork, *, metrics: PostingMetrics | None = None) -> None:
         self._uow = uow
+        self._metrics = metrics
 
     def handle(
         self, command: CaptureReservationCommand, *, now: datetime | None = None
+    ) -> CaptureResult:
+        result = self._capture(command, now=now)
+        tell(self._metrics, result.verdict, replayed=result.replayed)
+        return result
+
+    def _capture(
+        self, command: CaptureReservationCommand, *, now: datetime | None
     ) -> CaptureResult:
         now = now or datetime.now(UTC)
         operation_id = capture_operation_id(command.reservation_id)

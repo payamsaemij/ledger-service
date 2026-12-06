@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.application.ledger.authorization import Scope, Service
 from app.application.ledger.maintenance.reconcile import ReconciliationState
-from app.application.ledger.ports import UnitOfWork
+from app.application.ledger.ports import PostingMetrics, UnitOfWork
 from app.domain.ledger import AccountReference, JournalLine, Money, OperationId
 from app.domain.ledger.value_objects.currency import Currency
 from app.infrastructure.config import Settings
@@ -66,6 +66,11 @@ def get_reconciliation_state(request: Request) -> ReconciliationState:
 def get_uow(request: Request) -> UnitOfWork:
     """A fresh unit of work per request."""
     return SqlAlchemyUnitOfWork(request.app.state.session_factory)
+
+
+def get_posting_metrics(request: Request) -> PostingMetrics:
+    """What the ledger counts of the postings it answers, kept in the application's registry."""
+    return request.app.state.posting_metrics
 
 
 def authenticate_service(

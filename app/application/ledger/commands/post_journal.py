@@ -33,12 +33,13 @@ posting) and it replays the winner's recorded outcome.
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from app.application.ledger.ports import UnitOfWork
+from app.application.ledger.ports import PostingMetrics, UnitOfWork
 from app.application.ledger.posting import (
     PostingResult,
     post_under_locks,
     recorded_outcome,
     replay_outcome,
+    tell,
 )
 from app.domain.ledger import (
     JournalEntry,
@@ -62,10 +63,16 @@ class PostJournalCommand:
 class PostJournalHandler:
     """Executes one idempotent posting."""
 
-    def __init__(self, uow: UnitOfWork) -> None:
+    def __init__(self, uow: UnitOfWork, *, metrics: PostingMetrics | None = None) -> None:
         self._uow = uow
+        self._metrics = metrics
 
     def handle(self, command: PostJournalCommand) -> PostingResult:
+        result = self._post(command)
+        tell(self._metrics, result.verdict, replayed=result.replayed)
+        return result
+
+    def _post(self, command: PostJournalCommand) -> PostingResult:
         fingerprint = RequestFingerprint.of(command.lines)
 
         with self._uow as uow:

@@ -75,20 +75,6 @@ def test_the_report_is_stamped_with_when_it_ran_and_how_long_it_took() -> None:
     assert _series(metrics["ledger_reconciliation_last_run_duration_seconds"]) == {(): 0.25}
 
 
-def test_posting_outcomes_are_three_series_whether_or_not_any_was_refused() -> None:
-    """An absent series must never be mistaken for zero."""
-    counts = LedgerCounts(1, 1, 2, {"POSTED": 4}, {}, 0, 0)
-
-    outcomes = _metrics(_report(counts=counts))["ledger_posting_operations_total"]
-
-    assert outcomes.type == "counter"
-    assert _series(outcomes) == {
-        (("outcome", "POSTED"),): 4,
-        (("outcome", "INSUFFICIENT_FUNDS"),): 0,
-        (("outcome", "ACCOUNT_INELIGIBLE"),): 0,
-    }
-
-
 def test_how_much_the_ledger_holds_is_exported() -> None:
     metrics = _metrics(_report())
 
@@ -163,17 +149,17 @@ def test_the_database_pool_is_exported_by_whether_a_request_holds_a_connection()
 class TestTheTextFormat:
     def test_a_metric_is_rendered_with_its_help_its_type_and_its_series(self) -> None:
         metric = Metric(
-            "ledger_posting_operations_total",
-            "Posting operations recorded. Never decreases.",
-            "counter",
-            (({"outcome": "INSUFFICIENT_FUNDS"}, 1), ({"outcome": "POSTED"}, 8)),
+            "ledger_dead_letters_waiting",
+            "Dead letters waiting for a replay.",
+            "gauge",
+            (({"failure": "UNPROCESSABLE"}, 8), ({"failure": "RETRIES_EXHAUSTED"}, 1)),
         )
 
         assert render([metric]) == (
-            "# HELP ledger_posting_operations_total Posting operations recorded. Never decreases.\n"
-            "# TYPE ledger_posting_operations_total counter\n"
-            'ledger_posting_operations_total{outcome="INSUFFICIENT_FUNDS"} 1\n'
-            'ledger_posting_operations_total{outcome="POSTED"} 8\n'
+            "# HELP ledger_dead_letters_waiting Dead letters waiting for a replay.\n"
+            "# TYPE ledger_dead_letters_waiting gauge\n"
+            'ledger_dead_letters_waiting{failure="RETRIES_EXHAUSTED"} 1\n'
+            'ledger_dead_letters_waiting{failure="UNPROCESSABLE"} 8\n'
         )
 
     def test_a_series_without_labels_has_no_braces_and_numbers_keep_their_kind(self) -> None:

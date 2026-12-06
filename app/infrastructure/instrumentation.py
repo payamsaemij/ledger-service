@@ -10,6 +10,9 @@ suites, do not mix their counts.
   call site is changed.
 - The process and the Python runtime are read by the client library, and the
   event loop by one task started with the application.
+- What the service counted of its own work — its operations, by outcome — is
+  kept beside these on the same registry, by a module of the service's own,
+  and recorded through ``record``.
 
 Nothing is computed for a scrape and nothing queries the database: what a
 scrape reads is already in memory. Nothing here may raise into a request:
@@ -261,6 +264,12 @@ class Instrumentation:
         """
         worst, self._worst_lag = self._worst_lag, 0.0
         return worst
+
+    # --- the service's own ---
+
+    def record(self, reading: Callable[..., None], *arguments) -> None:
+        """Keep one of the service's own readings — an outcome it counted — under the rule below."""
+        self._safely(reading, *arguments)
 
     # --- the one rule ---
 
