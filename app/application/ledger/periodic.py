@@ -35,8 +35,8 @@ async def run_periodic[T](
 ) -> None:
     """Run ``pass_`` every ``interval_seconds`` until the task is cancelled.
 
-    ``name`` says which pass failed in the log; ``after`` sees each result
-    on the event loop, to report it.
+    ``name`` is written as the ``task`` of each line about a failing pass;
+    ``after`` sees each result on the event loop, to report it.
     """
     failing_with: type[Exception] | None = None
     while True:
@@ -48,15 +48,19 @@ async def run_periodic[T](
             # Shutdown while a pass is in flight: wait for it, then stop.
             await asyncio.wait({running})
             if not running.cancelled():
-                running.exception()  # retrieved here: it is not this loop's to log
+                running.exception()  # not a log call: it is retrieved here, not this loop's to log
             raise
         except Exception as error:  # noqa: BLE001 - keep the loop alive no matter what
             if error.__class__ is not failing_with:
-                logger.exception("%s failed; retrying next interval", name)
+                logger.exception(
+                    "a periodic pass failed; it is tried again next interval", extra={"task": name}
+                )
                 failing_with = error.__class__
             else:
                 logger.warning(
-                    "%s still failing (%s); retrying next interval", name, type(error).__name__
+                    "a periodic pass is still failing; it is tried again next interval",
+                    extra={"task": name},
+                    exc_info=error,
                 )
         else:
             failing_with = None

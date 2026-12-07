@@ -58,27 +58,28 @@ async def _run(outcomes: list, passes: int) -> tuple[int, list]:
     return passes, reported
 
 
-def _heard(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str, bool]]:
-    """(level, message, carried a traceback) for each line the loop logged."""
+def _heard(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str, str]]:
+    """(level, message, task) for each line the loop logged."""
     return [
-        (record.levelno, record.getMessage(), record.exc_info is not None)
+        (record.levelno, record.getMessage(), record.task)
         for record in caplog.records
         if record.name == LOGGER
     ]
 
 
+def _logged(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if record.name == LOGGER]
+
+
 #: The first failure of a run: an error, with its traceback.
-def first_failure() -> tuple[int, str, bool]:
-    return (logging.ERROR, "a pass failed; retrying next interval", True)
+FIRST_FAILURE = (logging.ERROR, "a periodic pass failed; it is tried again next interval", "a pass")
 
-
-#: The same failure going on: a warning, one line, no traceback.
-def still_failing(error: type) -> tuple[int, str, bool]:
-    return (
-        logging.WARNING,
-        f"a pass still failing ({error.__name__}); retrying next interval",
-        False,
-    )
+#: The same failure going on: a warning, one line, without the traceback.
+STILL_FAILING = (
+    logging.WARNING,
+    "a periodic pass is still failing; it is tried again next interval",
+    "a pass",
+)
 
 
 def test_nothing_runs_before_the_first_interval_and_then_one_pass_per_interval(
@@ -98,7 +99,8 @@ def test_a_failing_pass_is_logged_with_its_traceback_and_the_next_interval_runs(
         ran, reported = asyncio.run(_run([RuntimeError("a bug"), "recovered"], passes=3))
 
     assert (ran, reported) == (3, ["recovered", "recovered"])
-    assert _heard(caplog) == [first_failure()]
+    assert _heard(caplog) == [FIRST_FAILURE]
+    assert _logged(caplog)[0].exc_info[0] is RuntimeError
 
 
 def test_the_same_failure_going_on_is_one_line_per_cycle(caplog: pytest.LogCaptureFixture) -> None:
@@ -108,11 +110,9 @@ def test_the_same_failure_going_on_is_one_line_per_cycle(caplog: pytest.LogCaptu
         ran, reported = asyncio.run(_run([away, away, away, "recovered"], passes=5))
 
     assert (ran, reported) == (5, ["recovered", "recovered"])
-    assert _heard(caplog) == [
-        first_failure(),
-        still_failing(ConnectionError),
-        still_failing(ConnectionError),
-    ]
+    assert _heard(caplog) == [FIRST_FAILURE, STILL_FAILING, STILL_FAILING]
+    # Each line still names what fails, without the traceback a warning does not carry.
+    assert [record.exc_info[0] for record in _logged(caplog)] == [ConnectionError] * 3
 
 
 def test_a_pass_that_succeeds_ends_the_run_of_failures(caplog: pytest.LogCaptureFixture) -> None:
@@ -122,7 +122,7 @@ def test_a_pass_that_succeeds_ends_the_run_of_failures(caplog: pytest.LogCapture
     with caplog.at_level(logging.INFO, logger=LOGGER):
         asyncio.run(_run([bug, "well", bug], passes=4))
 
-    assert _heard(caplog) == [first_failure(), first_failure(), still_failing(RuntimeError)]
+    assert _heard(caplog) == [FIRST_FAILURE, FIRST_FAILURE, STILL_FAILING]
 
 
 def test_stopping_waits_for_the_pass_in_flight_and_leaves_it_unjudged(

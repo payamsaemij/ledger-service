@@ -30,7 +30,8 @@ from app.infrastructure.db.repositories.posting_operation import (
     SqlAlchemyPostingOperationRepository,
 )
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
-from app.main import create_app
+from app.infrastructure.http.correlation import current_request_id
+from app.main import SERVICE_NAME, create_app
 from tests.api.conftest import SUITE_SETTINGS
 from tests.support.api import (
     ACCOUNTS,
@@ -43,13 +44,13 @@ from tests.support.api import (
 )
 from tests.support.database import balance, count
 from tests.support.ledger import ALICE
+from tests.support.logging import hearing, read
 from tests.support.outages import the_database_goes_away
 from tests.support.world import open_world
 
 AWAY = {"detail": "the ledger's database is not answering; try again later"}
 BUG = "a detail of the inside that nobody outside should read"
 REQUEST_LINE = "app.presentation.middleware"
-FAILURE_LINE = "app.presentation.error_handlers"
 
 
 @pytest.fixture
@@ -64,8 +65,9 @@ def _posted(client: TestClient):
     return client.post(OPERATIONS, json=TRANSFER, headers=as_service("transfer-service"))
 
 
-def _messages(caplog: pytest.LogCaptureFixture, logger: str) -> list[str]:
-    return [record.getMessage() for record in caplog.records if record.name == logger]
+def _requests(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """The lines of the requests: what the logging middleware wrote."""
+    return [record for record in caplog.records if record.name == REQUEST_LINE]
 
 
 class TestTheDatabaseIsAway:
@@ -82,12 +84,15 @@ class TestTheDatabaseIsAway:
                     503,
                     {"status": "unavailable", "database": "down"},
                 )
-                (line,) = [
-                    line
-                    for line in _messages(caplog, REQUEST_LINE)
-                    if line.startswith(f"GET {path}")
-                ]
-                assert f"GET {path} -> 503 in " in line
+                # The probe's line, as any request's: its route, its status, an error —
+                # and, for one that failed, what kept the database from answering.
+                (line,) = [record for record in _requests(caplog) if record.route == path]
+                assert (line.getMessage(), line.levelno, line.status) == (
+                    "request failed",
+                    logging.ERROR,
+                    503,
+                )
+                assert isinstance(line.exc_info[1], StatementFailed)
 
     def test_a_request_that_needs_the_database_is_refused_with_one_answer(self, own_client) -> None:
         """Reads, writes and corrections alike: one status, one sentence, and the
@@ -126,11 +131,11 @@ class TestTheDatabaseIsAway:
             client.get(f"{ACCOUNTS}/{ALICE}/balance", headers=AUTH)
 
         lines = [
-            (record.levelno, record.getMessage().split(" -> ")[1][:3])
-            for record in caplog.records
-            if record.name == "app.presentation.middleware"
+            (record.levelno, record.getMessage(), record.status)
+            for record in _requests(caplog)
         ]
-        assert lines == [(logging.ERROR, "503")]
+        # The handler answered for the failure: the request's line says it failed, and why.
+        assert lines == [(logging.ERROR, "request failed", 503)]
 
     def test_the_metrics_answer_from_what_the_service_remembers(self, own_client) -> None:
         """Nothing is computed for a scrape: it answers while the database is
@@ -156,15 +161,26 @@ class TestTheDatabaseIsAway:
         assert (again.status_code, again.json()["result"]) == (200, "POSTED")
         assert balance(maintenance_engine, ALICE) == 875  # once, not twice
 
-    def test_what_the_database_said_is_logged_and_never_answered(self, own_client, caplog) -> None:
-        with the_database_goes_away(own_client):
-            response = own_client.get(f"{ACCOUNTS}/{ALICE}/balance", headers=AUTH)
+    def test_what_the_database_said_is_in_the_requests_line_and_never_answered(
+        self, own_client
+    ) -> None:
+        """The handler answers for the failure and leaves the error on the request:
+        one line of the standard says which request it was, by route and by the
+        id the caller was given, and what the database said — which names no
+        row and no secret."""
+        with hearing(SERVICE_NAME, current_request_id) as sink:
+            with the_database_goes_away(own_client):
+                response = own_client.get(f"{ACCOUNTS}/{ALICE}/balance", headers=AUTH)
 
-        (line,) = _messages(caplog, FAILURE_LINE)
-        assert line.startswith(
-            f"GET /api/v1/accounts/{{account_reference}}/balance -> 503"
-            f" (request-id={response.headers['X-Request-ID']}): the database is away (connection failed"
+        (line,) = [line for line in read(sink.getvalue()) if line["message"] == "request failed"]
+        assert (line["level"], line["route"], line["status"]) == (
+            "error",
+            f"{ACCOUNTS}/{{account_reference}}/balance",
+            503,
         )
+        assert line["request_id"] == response.headers["X-Request-ID"]
+        assert line["exception_type"] == "OperationalError"
+        assert line["exception_message"].startswith("(psycopg.OperationalError) connection failed")
         assert "connection failed" not in response.text
 
     def test_a_database_that_is_silent_rather_than_refused_is_given_up_on(self) -> None:
@@ -250,8 +266,9 @@ class TestABugInsideTheService:
                 own_client.post(OPERATIONS, json=TRANSFER, headers=AUTH)
 
     def test_the_caller_is_told_that_it_failed_and_nothing_else(self, caplog, monkeypatch) -> None:
-        """The response, and the one line the service writes: no traceback, no
-        detail, no table — the request id is the whole of what they share."""
+        """The response says that it failed, and nothing else. The service writes
+        the request's one line — as the exception passes the logging middleware
+        — with what went wrong in it: the request id is what the two share."""
         settings = SUITE_SETTINGS.model_copy(update={"reservation_sweep_enabled": False})
         client = TestClient(create_app(settings), raise_server_exceptions=False)
 
@@ -266,15 +283,14 @@ class TestABugInsideTheService:
 
         assert (response.status_code, response.json()) == (500, {"detail": "internal server error"})
         assert response.headers["X-Request-ID"] == "trace-12345678"
-        (line,) = [record for record in caplog.records if record.name == FAILURE_LINE]
-        assert (line.getMessage(), line.levelno) == (
-            "POST /api/v1/operations -> 500 (request-id=trace-12345678): unhandled RuntimeError",
-            logging.ERROR,
-        )
-        logged = "".join(
-            record.getMessage() for record in caplog.records if record.name.startswith("app.")
-        )
-        assert BUG not in response.text + logged
+        written = _requests(caplog)
+        assert [record.getMessage() for record in written] == ["request failed"]
+        (line,) = written
+        assert (line.levelno, line.route, line.status) == (logging.ERROR, OPERATIONS, 500)
+        # What went wrong travels with the line, as the exception — and is
+        # written as its type and its message; never in the answer.
+        assert (line.exc_info[0], str(line.exc_info[1])) == (RuntimeError, BUG)
+        assert BUG not in response.text
 
 
 class TestAStatementThatRunsTooLong:

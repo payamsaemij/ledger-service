@@ -20,7 +20,6 @@ from tests.support.events import DeadLetters
 
 HANDLER = "ledger.account-lifecycle"
 MAX_ATTEMPTS = 6
-TOPIC_AT = "account.events.v1[0]@7"
 
 
 class FakeConsumer:
@@ -160,8 +159,12 @@ def test_a_message_that_keeps_failing_is_dead_lettered_after_the_last_attempt(
         MAX_ATTEMPTS,
         "ConnectionError: database connection lost",
     )
-    assert f"dead-lettered message on {TOPIC_AT} after 6 deliveries (RETRIES_EXHAUSTED:" in caplog.text
-    assert "it is kept until it is replayed" in caplog.text
+    # One line, saying where the message is, how often it was delivered and why it is kept.
+    (line,) = caplog.records
+    assert line.getMessage() == "a message is kept as a dead letter until it is replayed"
+    assert (line.topic, line.partition, line.offset) == ("account.events.v1", 0, 7)
+    assert (line.deliveries, line.failure) == (MAX_ATTEMPTS, "RETRIES_EXHAUSTED")
+    assert line.reason == "ConnectionError: database connection lost"
 
 
 def test_what_is_kept_is_the_message_whole_and_where_it_came_from() -> None:
@@ -263,7 +266,9 @@ def test_a_message_that_is_kept_already_is_committed_and_not_kept_twice(
         outcome = delivery.deliver(consumer, _message(7))
 
     assert (outcome, consumer.commits) == (Outcome.DEAD_LETTERED, 1)
-    assert f"message on {TOPIC_AT} is dead-lettered already; moving on" in caplog.text
+    (line,) = caplog.records
+    assert line.getMessage() == "a message is dead-lettered already; it is moved past"
+    assert (line.offset, line.deliveries, line.failure) == (7, 1, "UNPROCESSABLE")
 
 
 def test_a_message_that_cannot_be_kept_does_not_have_its_offset_committed() -> None:

@@ -249,16 +249,25 @@ class ReconciliationState:
         def announce(report: ReconciliationReport) -> None:
             if report.consistent:
                 logger.info(
-                    "reconciliation: consistent (%d accounts, %d entries) in %.0f ms",
-                    report.counts.accounts,
-                    report.counts.journal_entries,
-                    report.took_seconds * 1000,
+                    "the ledger is consistent",
+                    extra={
+                        "accounts": report.counts.accounts,
+                        "journal_entries": report.counts.journal_entries,
+                        "duration_ms": round(report.took_seconds * 1000),
+                    },
                 )
             else:
-                broken = "; ".join(
-                    f"{finding.check}: {finding.violations}" for finding in report.broken
+                # Which rule is broken and by how many records. The records
+                # themselves are read from the ledger (``GET /reconciliation``).
+                logger.error(
+                    "the ledger is inconsistent",
+                    extra={
+                        "broken": [
+                            {"check": finding.check, "violations": finding.violations}
+                            for finding in report.broken
+                        ]
+                    },
                 )
-                logger.error("reconciliation: the ledger is INCONSISTENT — %s", broken)
 
         await run_periodic(
             self.run,

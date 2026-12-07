@@ -153,7 +153,9 @@ class TestConsumingAccountEvents:
                     kafka, topic, handler, done, own_group("ledger-it-dead-letter"), session_factory
                 )
 
-            assert "dead-lettered message" in caplog.text
+            assert [
+                record.getMessage() for record in caplog.records
+            ] == ["a message is kept as a dead letter until it is replayed"]
             assert count(engine, "dead_letter_events") == 1
             assert read_row(
                 engine,

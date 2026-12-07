@@ -42,7 +42,8 @@ class ExpireReservationsHandler:
                 expired.extend(self._expire_on(reference, now))
             except Exception:  # noqa: BLE001 - one bad account must not stop the sweep
                 logger.exception(
-                    "expiring the holds of account %s failed; continuing the sweep", reference
+                    "expiring the holds of an account failed; the sweep goes on",
+                    extra={"account_reference": str(reference)},
                 )
         return tuple(expired)
 
@@ -73,7 +74,7 @@ async def run_reservation_sweep(
 
     def report(expired: tuple) -> None:
         if expired:
-            logger.info("reservation sweep: ended %d expired hold(s)", len(expired))
+            logger.info("the reservation sweep ended expired holds", extra={"expired": len(expired)})
 
     await run_periodic(
         service.handle,

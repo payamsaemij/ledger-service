@@ -111,7 +111,6 @@ class EventDelivery:
 
     def deliver(self, consumer: Consumer, message: Any) -> Outcome:
         """Handle one message and say how it ended."""
-        where = f"{message.topic}[{message.partition}]@{message.offset}"
         key = (message.topic, message.partition, message.offset)
         try:
             event = json.loads(message.value.decode("utf-8"))
@@ -150,12 +149,14 @@ class EventDelivery:
                 )
             wait = min(self._backoff_seconds * 2 ** (attempt - 1), self._max_backoff_seconds)
             logger.warning(
-                "handling %s failed (attempt %d/%d): %s — retrying in %.1fs",
-                where,
-                attempt,
-                self._max_attempts,
-                error,
-                wait,
+                "event handler failed; the message is delivered again",
+                extra=_where(
+                    message,
+                    deliveries=attempt,
+                    max_deliveries=self._max_attempts,
+                    retry_in_ms=round(wait * 1000),
+                ),
+                exc_info=error,
             )
             consumer.seek(TopicPartition(message.topic, message.partition), message.offset)
             if self._pause(wait):
@@ -176,7 +177,6 @@ class EventDelivery:
         event: object,
     ) -> Outcome:
         """Keep the message whole; then — only once it is kept — let the partition move on."""
-        where = f"{message.topic}[{message.partition}]@{message.offset}"
         identity = identify(event)
         kept = self._dead_letters.record(
             DeadLetter(
@@ -194,21 +194,20 @@ class EventDelivery:
                 attempts=attempts,
             )
         )
+        said = _where(message, deliveries=attempts, failure=failure.value, reason=reason)
         if kept:
-            logger.error(
-                "dead-lettered message on %s after %d deliver%s (%s: %s);"
-                " it is kept until it is replayed",
-                where,
-                attempts,
-                "y" if attempts == 1 else "ies",
-                failure.value,
-                reason,
-            )
+            logger.error("a message is kept as a dead letter until it is replayed", extra=said)
         else:
-            logger.warning("message on %s is dead-lettered already; moving on", where)
+            logger.warning("a message is dead-lettered already; it is moved past", extra=said)
         self._attempts.clear((message.topic, message.partition, message.offset))
         consumer.commit()
         return Outcome.DEAD_LETTERED
+
+
+
+def _where(message: Any, **fields: object) -> dict[str, object]:
+    """The fields that find a message in its topic."""
+    return {"topic": message.topic, "partition": message.partition, "offset": message.offset, **fields}
 
 
 def _text_of(raw: bytes | None) -> str | None:

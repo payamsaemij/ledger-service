@@ -344,16 +344,20 @@ class TestWhatTheServiceRemembers:
 
         assert sleeps == [5, 5, 5]  # one run per interval, after each sleep
         assert (state.failed_runs, state.report is not None) == (1, True)  # the loop never died
-        assert "reconciliation cycle failed; retrying next interval" in caplog.text
+        (failed,) = [
+            record
+            for record in caplog.records
+            if record.getMessage() == "a periodic pass failed; it is tried again next interval"
+        ]
+        # The line says which pass failed, and with what.
+        assert (failed.levelno, failed.task) == (logging.ERROR, "reconciliation cycle")
+        assert failed.exc_info[0] is ConnectionError
 
     @pytest.mark.parametrize(
         ("gaps", "announced"),
         [
-            ((), "reconciliation: consistent (0 accounts, 0 entries)"),
-            (
-                (_gap(ALICE, balance=1, per_journal=0),),
-                "reconciliation: the ledger is INCONSISTENT — balance_projection: 1",
-            ),
+            ((), "the ledger is consistent"),
+            ((_gap(ALICE, balance=1, per_journal=0),), "the ledger is inconsistent"),
         ],
         ids=["a consistent ledger", "a broken one"],
     )
@@ -371,4 +375,12 @@ class TestWhatTheServiceRemembers:
             with pytest.raises(asyncio.CancelledError):
                 asyncio.run(state.run_forever(5))
 
-        assert announced in caplog.text
+        (line,) = [record for record in caplog.records if record.getMessage() == announced]
+        if announced == "the ledger is consistent":
+            assert (line.levelno, line.accounts, line.journal_entries) == (logging.INFO, 0, 0)
+        else:
+            # Which rule is broken and by how many records — never the records themselves.
+            assert (line.levelno, line.broken) == (
+                logging.ERROR,
+                [{"check": "balance_projection", "violations": 1}],
+            )

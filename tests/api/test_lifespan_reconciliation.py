@@ -12,10 +12,12 @@ from fastapi.testclient import TestClient
 
 from app import main
 from app.application.ledger.maintenance.reconcile import BALANCE_PROJECTION, TRIAL_BALANCE
-from app.main import create_app
+from app.infrastructure.http.correlation import current_request_id
+from app.main import SERVICE_NAME, create_app
 from tests.api.conftest import SUITE_SETTINGS
 from tests.support.api import AUTH, METRICS, RECONCILIATION
 from tests.support.ledger import ALICE
+from tests.support.logging import hearing, lines_of, read
 from tests.support.schema import write
 from tests.support.world import open_world
 
@@ -68,11 +70,14 @@ def test_it_runs_again_every_interval(uow_factory) -> None:
 
 
 def test_with_the_periodic_pass_switched_off_nothing_runs_until_an_operator_asks(
-    uow_factory, maintenance_engine, capsys
+    uow_factory, maintenance_engine
 ) -> None:
     open_world(uow_factory)
     _drift(maintenance_engine)
-    with TestClient(create_app(_settings(reconciliation_enabled=False))) as client:
+    with (
+        hearing(SERVICE_NAME, current_request_id) as sink,
+        TestClient(create_app(_settings(reconciliation_enabled=False))) as client,
+    ):
         state = client.app.state.reconciliation
         assert state.report is None
         assert (
@@ -85,7 +90,8 @@ def test_with_the_periodic_pass_switched_off_nothing_runs_until_an_operator_asks
         assert response.status_code == 200
         assert response.json()["consistent"] is False
         assert state.report is not None
-    assert "[shutdown] reconciliation stopped" not in capsys.readouterr().out
+    # Nothing ran in the background, so nothing says that it stopped.
+    assert lines_of(read(sink.getvalue()), "reconciliation stopped") == []
 
 
 def test_a_first_run_that_fails_does_not_keep_the_service_from_starting(
@@ -117,12 +123,13 @@ def test_a_first_run_that_fails_does_not_keep_the_service_from_starting(
     assert "the first reconciliation could not run" in caplog.text
 
 
-def test_reconciliation_stops_before_the_database_connections_go(uow_factory, capsys) -> None:
+def test_reconciliation_stops_before_the_database_connections_go(uow_factory) -> None:
     open_world(uow_factory)
-    with TestClient(create_app(_settings())) as client:
+    with (
+        hearing(SERVICE_NAME, current_request_id) as sink,
+        TestClient(create_app(_settings())) as client,
+    ):
         assert client.get("/health/live").status_code == 200
 
-    printed = capsys.readouterr().out
-    assert printed.index("[shutdown] reconciliation stopped") < printed.index(
-        "[shutdown] database connections disposed"
-    )
+    said = [line["message"] for line in read(sink.getvalue())]
+    assert said.index("reconciliation stopped") < said.index("database connections disposed")

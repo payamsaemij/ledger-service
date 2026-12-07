@@ -63,10 +63,9 @@ class ReplayDeadLettersHandler:
             except Exception as error:  # noqa: BLE001 - it goes back to waiting; the rest are replayed
                 self._dead_letters.mark_replay_failed(kept.dead_letter_id, described(error))
                 logger.warning(
-                    "dead letter %s (%s) could not be replayed (%s); it goes on waiting",
-                    kept.dead_letter_id,
-                    kept.event_type,
-                    error,
+                    "a dead letter could not be replayed; it goes on waiting",
+                    extra={"dead_letter_id": str(kept.dead_letter_id), "event_type": kept.event_type},
+                    exc_info=error,
                 )
                 still_waiting += 1
                 continue

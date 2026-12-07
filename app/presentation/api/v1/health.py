@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -16,11 +16,15 @@ def liveness() -> dict[str, str]:
 
 
 @router.get("/health/ready")
-def readiness(session: Session = Depends(get_session)):
+def readiness(request: Request, session: Session = Depends(get_session)):
     """Readiness: can this instance serve traffic (database reachable)?"""
     try:
         session.execute(text("SELECT 1"))
-    except SQLAlchemyError:
+    except SQLAlchemyError as error:
+        # Left on the request: the probe's line then says what kept the database
+        # from answering, as the line of any request does when a handler answers
+        # for a failure.
+        request.state.failure = error
         return JSONResponse(
             status_code=503,
             content={"status": "unavailable", "database": "down"},

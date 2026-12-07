@@ -8,7 +8,6 @@ is a ``503``, and anything else is a ``500`` that says nothing about what
 went wrong. The caller quotes the request id; the log has the rest.
 """
 
-import logging
 from collections.abc import Callable
 
 from fastapi import FastAPI, Request, status
@@ -26,9 +25,6 @@ from app.domain.ledger import (
     ReservationNotFoundError,
     UnknownOperationError,
 )
-from app.presentation.middleware import route_of
-
-logger = logging.getLogger(__name__)
 
 #: (error class, HTTP status). A lookup walks the error's class hierarchy, so
 #: a specific class wins over the general one at the end.
@@ -83,16 +79,12 @@ def _failed(request: Request, status_code: int, detail: str) -> JSONResponse:
 def _database_is_away(request: Request, error: Exception) -> JSONResponse:
     """``503``: the request was fine; the ledger's database was not.
 
-    What the database said is logged — why a connection was refused names
-    no row and no secret — and the caller is told only to try again.
+    What the database said is in the request's line of the log — why a
+    connection was refused names no row and no secret — and the caller is
+    told only to try again. The error is left on the request for the logging
+    middleware to carry.
     """
-    logger.warning(
-        "%s %s -> 503 (request-id=%s): the database is away (%s)",
-        request.method,
-        route_of(request),
-        request.state.request_id,
-        getattr(error, "orig", error),
-    )
+    request.state.failure = error
     return _failed(request, status.HTTP_503_SERVICE_UNAVAILABLE, _DATABASE_AWAY)
 
 
@@ -100,17 +92,10 @@ def _unhandled(request: Request, error: Exception) -> JSONResponse:
     """``500``: a bug, or a database error that is not a lost connection.
 
     The caller learns that the request failed and nothing else. The
-    exception goes on to the server after this, and the server logs it with
-    its traceback; here only the fact is recorded, with the request id that
-    finds it.
+    exception goes on to the server after this: the request's line is
+    written as it passes the logging middleware, with the traceback and the
+    request id that finds it.
     """
-    logger.error(
-        "%s %s -> 500 (request-id=%s): unhandled %s",
-        request.method,
-        route_of(request),
-        request.state.request_id,
-        type(error).__name__,
-    )
     return _failed(request, status.HTTP_500_INTERNAL_SERVER_ERROR, _INTERNAL_ERROR)
 
 

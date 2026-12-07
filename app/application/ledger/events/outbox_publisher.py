@@ -70,22 +70,22 @@ class OutboxPublisher:
                 # hold back everything behind it.
                 self._outbox.abandon(row.event_id, described(error))
                 logger.error(
-                    "outbox: event %s (%s) cannot be published and is abandoned (%s);"
-                    " it stays in the outbox until it is re-queued",
-                    row.event_id,
-                    row.event_type,
-                    error,
+                    "an outbox event cannot be published and is abandoned; it waits until it is"
+                    " re-queued",
+                    extra={"event_id": str(row.event_id), "event_type": row.event_type},
+                    exc_info=error,
                 )
                 continue
             except Exception as error:  # noqa: BLE001 - a broker outage must not crash the pass
                 self._outbox.record_failure(row.event_id, described(error))
                 logger.warning(
-                    "publishing event %s (%s) failed (attempt %d): %s —"
-                    " nothing behind it is published this cycle",
-                    row.event_id,
-                    row.event_type,
-                    row.publish_attempts + 1,
-                    error,
+                    "an outbox event was not published; nothing behind it is published this cycle",
+                    extra={
+                        "event_id": str(row.event_id),
+                        "event_type": row.event_type,
+                        "attempt": row.publish_attempts + 1,
+                    },
+                    exc_info=error,
                 )
                 break
             self._outbox.mark_published(row.event_id)
@@ -106,7 +106,7 @@ class OutboxPublisher:
 
         def report(count: int) -> None:
             if count:
-                logger.info("outbox: published %d event(s)", count)
+                logger.info("outbox events were published", extra={"published": count})
 
         await run_periodic(
             self.publish_pending,

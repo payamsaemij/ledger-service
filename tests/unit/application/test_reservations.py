@@ -561,7 +561,10 @@ class TestExpirySweep:
             expired = ExpireReservationsHandler(failing_once).handle(now=AN_HOUR_LATER)
 
         assert len(expired) == 1  # the other account's hold was still ended
-        assert "continuing the sweep" in caplog.text
+        (warning,) = [
+            record for record in caplog.records if record.getMessage().startswith("expiring the holds")
+        ]
+        assert warning.getMessage() == "expiring the holds of an account failed; the sweep goes on"
 
 
 def test_the_sweep_loop_runs_a_pass_every_interval_and_survives_a_failure(monkeypatch) -> None:
