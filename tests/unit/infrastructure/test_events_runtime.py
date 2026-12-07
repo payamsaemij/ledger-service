@@ -8,6 +8,7 @@ integration test.
 
 import asyncio
 import json
+import logging
 from datetime import UTC, datetime
 
 import pytest
@@ -192,4 +193,8 @@ def test_a_consumer_that_will_not_stop_is_reported_and_left_to_end_with_the_proc
     timeline, _ = _run_lifespan(monkeypatch, consumer_type=StillRunningConsumer)
 
     assert timeline[-2:] == ["consumer joined after at most 10s", "broker closed"]
-    assert "the events consumer did not stop within 10s" in caplog.text
+    (left,) = caplog.records
+    assert left.getMessage() == (
+        "the events consumer did not stop in time; it is a daemon thread and ends with the process"
+    )
+    assert (left.levelno, left.waited_ms) == (logging.ERROR, 10_000)

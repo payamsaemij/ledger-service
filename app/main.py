@@ -25,15 +25,23 @@ from app.infrastructure.db.engine import create_db_engine, create_session_factor
 from app.infrastructure.db.repositories.reconciliation import SqlAlchemyReconciliationQueries
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 from app.infrastructure.events.runtime import EventsRuntime, start_events_runtime
+from app.infrastructure.http.correlation import current_request_id
 from app.infrastructure.instrumentation import Instrumentation
 from app.infrastructure.logging import configure_logging
 from app.presentation.api.router import api_router
 from app.presentation.api.v1 import health
 from app.presentation.api.v1.instrumentation import router as instrumentation_router
 from app.presentation.error_handlers import register_exception_handlers
-from app.presentation.middleware import RequestIDMiddleware, RequestMetricsMiddleware
+from app.presentation.middleware import (
+    RequestIDMiddleware,
+    RequestLoggingMiddleware,
+    RequestMetricsMiddleware,
+)
 
 logger = logging.getLogger(__name__)
+
+#: What the service is called across the platform: by Compose, by Prometheus and in its log.
+SERVICE_NAME = "ledger-service"
 
 
 @asynccontextmanager
@@ -51,7 +59,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     with engine.connect() as connection:
         database = connection.execute(text("SELECT current_database()")).scalar_one()
         version = connection.execute(text("SHOW server_version")).scalar_one()
-    print(f"[startup] database connected: {database} (postgres {version})")
+    logger.info("database connected", extra={"database": database, "server_version": version})
 
     # Before anything is answered: the ledger's own accounts (cash, loans,
     # settlements in transit, fee income, interest income) are what every
@@ -60,7 +68,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     # are missing, and finds the rest — and a database that cannot be
     # written here stops the start, as an unreadable one did above.
     opened = ProvisionOwnAccountsHandler(uow_factory()).handle()
-    print(f"[startup] own accounts present ({len(opened)} opened)")
+    logger.info("the ledger's own accounts are present", extra={"opened": len(opened)})
 
     # Holds whose time has passed are ended by a periodic sweep. Every write
     # on an account ends that account's lapsed holds itself, so the sweep is
@@ -114,23 +122,23 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         reconciling.cancel()
         with suppress(asyncio.CancelledError):
             await reconciling
-        print("[shutdown] reconciliation stopped")
+        logger.info("reconciliation stopped")
     if sweep is not None:
         sweep.cancel()
         with suppress(asyncio.CancelledError):
             await sweep
-        print("[shutdown] reservation sweep stopped")
+        logger.info("reservation sweep stopped")
     if events is not None:
         # Before the engine goes: both workers open units of work.
         await events.stop()
-        print("[shutdown] events runtime stopped")
+        logger.info("events runtime stopped")
     engine.dispose()
-    print("[shutdown] database connections disposed")
+    logger.info("database connections disposed")
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
-    configure_logging()
+    configure_logging(SERVICE_NAME, request_id=current_request_id)
     application = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
@@ -198,6 +206,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.instrumentation = instrumentation
     application.state.posting_metrics = PostingCounters(instrumentation)
     application.add_middleware(RequestMetricsMiddleware, instrumentation=instrumentation)
+    application.add_middleware(RequestLoggingMiddleware)
     application.include_router(instrumentation_router)
     # Root-level probes (the container health check hits /health/live); the
     # same endpoints and every business router are exposed under /api/v1.

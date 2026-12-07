@@ -30,9 +30,9 @@ uv run pytest
 uv run uvicorn app.main:app --port 8004 --no-access-log
 ```
 
-`--no-access-log` is how the service is deployed: it writes its own request
-log, each line with its request id ([Logging](#logging)). Without it every
-request is logged twice.
+`--no-access-log` is how the service is deployed; the service is the same
+without it, for it turns the server's access log off itself and writes the
+line of each request, with its request id ([Logging](#logging)).
 
 ## Deployment
 
@@ -842,9 +842,9 @@ the rule.
 
 | What is seen | What it means | What to do |
 |---|---|---|
-| `503` from every request; readiness says `database: down` | PostgreSQL is away, or every connection is taken | Nothing is lost while it is away — a refused request is recorded nowhere, and its caller sends it again under the same id. Bring the database back; the service needs nothing. |
+| `503` from every request; readiness says `database: down` | PostgreSQL is away, or every connection is taken | Nothing is lost while it is away — a refused request is recorded nowhere, and its caller sends it again under the same id. The line the readiness probe leaves says which of the two it is. Bring the database back; the service needs nothing. |
 | Requests slow, then `503` | a statement or a lock is waiting past its limit | A transaction holds locks for long: look for the blocker in `pg_stat_activity`. |
-| `500`, with a request id | a bug, or a database error | Find the id in the log; the traceback follows its line. |
+| `500`, with a request id | a bug, or a database error | Find the id in the log: the request's line carries the exception and its traceback. |
 | `401` from one service | its secret is not the one the ledger holds | Put the same secret on both sides ([Rotating a secret](#rotating-a-secret)). |
 | `403` from one service | it is not allowed to do that | Give it the scope at the ledger — or ask why it is asking. |
 | `ledger_outbox_events_pending_for_seconds` growing | the broker is away, or refuses the records | The log says which. Nothing is lost: the events go out, in order, once the broker is back. |
@@ -891,39 +891,67 @@ are all taken.
 
 ## Logging
 
-Plain text on the standard streams, one line per record, where the
-platform's containers collect it: uvicorn's own lines and the service's,
-each `LEVEL: logger: message`. Structured (JSON) logging waits for the
-platform's log collector, which is planned and not deployed.
-
-**Every request leaves one line**, once it is answered:
+JSON on the standard output, one object per line, where the platform's
+containers collect it — the shape every service of the platform shares (the
+platform's logging standard, `banking-observability`,
+`docs/standards/logging.md`):
 
 ```
-INFO: app.presentation.middleware: POST /api/v1/operations -> 200 in 12ms (request-id=3f9a…)
+{"timestamp":"2026-12-07T15:11:04.118Z","level":"info","service_name":"ledger-service","logger":"app.presentation.middleware","message":"request answered","request_id":"3f9a1c6e0b2d4f7a9e1c3b5d7f9a1c3e","method":"POST","route":"/api/v1/operations","status":200,"duration_ms":12}
 ```
 
-- It names the request by its **route as the service declares it**
-  (`/api/v1/accounts/{account_reference}/statement`), never by the path as
-  it was sent: no account number, no cursor. No header and no body is in it.
-- It carries the **request id** the caller was given in `X-Request-ID`
-  (the caller's own, when it sent a well-formed one): the id to quote, and
-  to look for in the log of every service the request went through.
-- A refusal is a `WARNING` — a caller with a wrong secret or a wrong scope
-  says so on every request it makes — and a failure an `ERROR`. The health
-  probes are silent while they pass.
-- A request that ends in an exception leaves its line where the exception
-  is handled, with the request id; the server then logs the exception with
-  its traceback. A failed statement's parameters are never in it: no
-  account, amount or id is written with a failed statement.
+Every line carries `timestamp` (RFC 3339, UTC), `level`, `service_name`,
+`logger` and a fixed `message` — what varies is a field (`request_id`,
+`route`, `status`, `duration_ms`, `exception_type`, …), never part of the
+message text. The level is fixed: `info` for the service's own work and for
+the server's own lines, `warning` for every library. There is no setting to
+change it.
 
-**Background passes** — the sweep, the publisher, reconciliation — log the
-first failure of a run with its traceback and then one line per cycle, so
-an outage does not bury the log. The Kafka client, which reports every
-reconnect in several lines, is held to its first line and then one every
-five seconds.
+**Every request leaves one line**, once it is over:
 
-Never written anywhere: a service secret, a database password, what a
-failed statement carried.
+- It names the request by its **method and its route as the service declares
+  it** (`/api/v1/accounts/{account_reference}/statement`), never by the path
+  as it was sent: no account number, no cursor, no operation id. No header
+  and no body is in it. A request that matched no route is `unmatched`: there
+  is no route to name it by, and its path is whatever the caller sent.
+- It carries the **request id** the caller was given in `X-Request-ID` (the
+  caller's own, when it sent a well-formed one): the id to quote, and to
+  look for in the log of every service the request went through.
+- A refusal is a `warning` — a caller with a wrong secret or a wrong scope
+  says so on every request it makes — and a failure an `error`. The health
+  probes and the scrapes of the metrics, at the root and under the API
+  prefix, say nothing while they pass; one that fails is logged like any
+  other request.
+- A request that ends in an exception — the database away, a statement past
+  its limit, a bug — leaves one `error` line, `request failed`, with the
+  request id and what went wrong: `exception_type`, `exception_message` and
+  `exception_stacktrace`, whether a handler of the service answered for it
+  or the server did. The exception is written once: the server's own
+  "Exception in ASGI application" line for it is kept back. A failed
+  statement's text, its bound values and the database's detail are never in
+  it: no account, amount or id is written with a failed statement.
+
+**Background passes** — the sweep, the publisher, reconciliation — write the
+first failure of a run with its traceback and then one line per cycle, so an
+outage does not bury the log. Reconciliation says in a line whether the
+ledger is consistent, and a message that could not be applied is written
+once as a dead letter, with its deliveries and the reason. The Kafka client,
+which reports every reconnect in several lines, is held to its first line and
+then one every 5 seconds.
+
+An event says what was done to an account — opened, its status changed,
+closed — by its reference and never with its balance.
+
+Never written anywhere: a service secret, a database password, what a failed
+statement carried. A field whose name holds a secret (`password`, `token`,
+`api_key`, …) is written as `[redacted]`.
+
+`app/infrastructure/logging.py` holds the handler and the formatter;
+`tests/unit/test_logging.py` holds the service to the standard — one of its
+tests reads the code under `app/` and fails on a `print`, on a message built
+from values, or on a field named after the line itself — and
+`tests/api/test_logging_api.py` and `tests/api/test_request_logging.py`
+read what the real application writes.
 
 ## Tests
 
@@ -939,9 +967,10 @@ uv run pytest tests/api       # the real application
 |---|---|---|
 | `tests/unit/domain` | the rules of money, the journal, the account, the hold, the correction | nothing |
 | `tests/unit/application` | each use case — its idempotency, its refusals — and the event handler and delivery policy, over in-memory ports | nothing |
-| `tests/unit/infrastructure`, `tests/unit/presentation` | the Kafka adapters, the wire envelope, the ledger's own counters, the metrics text, the settings' fail-fast rules, the log | nothing |
+| `tests/unit/infrastructure`, `tests/unit/presentation` | the Kafka adapters, the wire envelope, the ledger's own counters, the metrics text, the settings' fail-fast rules | nothing |
+| `tests/unit/test_logging.py` | the log as the standard says: the shape of a line, the request's id on every line, what is never in it, a broker that floods, and the code under `app/` | nothing |
 | `tests/integration` | what only PostgreSQL gives: constraints, triggers, row locks under real parallelism, one transaction per posting, the event tables, dead letters; and the Kafka adapters against a real broker | PostgreSQL; Kafka for one module |
-| `tests/api` | every endpoint through the real application: status codes, shapes, authorization, validation, failures, and the published contracts | PostgreSQL |
+| `tests/api` | every endpoint through the real application: status codes, shapes, authorization, validation, failures, the log of a request, and the published contracts | PostgreSQL |
 
 The API and integration suites need the PostgreSQL provided by
 `banking-infra`. Each creates its own scratch database (`ledger_db_test_<pid>`

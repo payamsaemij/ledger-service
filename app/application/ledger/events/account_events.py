@@ -153,9 +153,9 @@ class AccountLifecycleHandler:
                 )
                 uow.commit()
                 logger.error(
-                    "account.opened for bank account %s cannot be acted on (%s); reported",
-                    bank_account_id,
-                    error,
+                    "an account cannot be opened in the ledger; the failure is reported",
+                    extra={"event_id": str(event.event_id), "bank_account_id": str(bank_account_id)},
+                    exc_info=error,
                 )
                 return
             if self._already_filed(uow, account):
@@ -171,10 +171,12 @@ class AccountLifecycleHandler:
             record_account_provisioned(uow.events, account)
             uow.commit()
         logger.info(
-            "provisioned the ledger account %s of bank account %s (%s)",
-            account.reference,
-            bank_account_id,
-            account.status.value,
+            "a ledger account was provisioned",
+            extra={
+                "account_reference": str(account.reference),
+                "bank_account_id": str(bank_account_id),
+                "status": account.status.value,
+            },
         )
 
     @staticmethod
@@ -226,10 +228,9 @@ class AccountLifecycleHandler:
                 )
                 uow.commit()
                 logger.info(
-                    "bank account %s was reported %s before the ledger has it;"
-                    " the report waits for its opening",
-                    bank_account_id,
-                    reported.value,
+                    "a status was reported for an account the ledger does not hold yet; the report"
+                    " waits for its opening",
+                    extra={"bank_account_id": str(bank_account_id), "reported_status": reported.value},
                 )
                 return
             account = uow.accounts.get_locked({reference})[reference]
@@ -237,7 +238,10 @@ class AccountLifecycleHandler:
             if updated is not account:
                 uow.accounts.save(updated)
             uow.commit()
-        logger.info("ledger account %s: %s", reference, note)
+        logger.info(
+            "an account's status report was applied",
+            extra={"account_reference": str(reference), "note": note},
+        )
 
     # -- anything else --------------------------------------------------------
 
@@ -289,12 +293,15 @@ def _apply_status(
     if updated.status is LedgerAccountStatus.CLOSING:
         # The bank account is closed there; its funds are still here.
         record_account_closing(uow.events, updated)
+        # What the account still holds is in the ledger, not in the log.
         logger.warning(
-            "bank account %s was closed at Account Service with %s %s still in the ledger;"
+            "an account was closed at Account Service with funds still in the ledger;"
             " the money may now only go out",
-            account.bank_account_id,
-            updated.balance.amount,
-            updated.currency.value,
+            extra={
+                "account_reference": str(account.reference),
+                "bank_account_id": str(account.bank_account_id),
+                "currency": updated.currency.value,
+            },
         )
-        return updated, f"{account.status.value} -> CLOSING ({updated.balance.amount} still in it)"
+        return updated, f"{account.status.value} -> CLOSING"
     return updated, f"{account.status.value} -> {updated.status.value}"

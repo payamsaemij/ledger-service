@@ -146,7 +146,11 @@ class EventConsumerThread(threading.Thread):
             try:
                 consumer = self._connect()
             except Exception as error:  # noqa: BLE001 - an outage must not crash the thread
-                logger.warning("kafka consumer connect failed (%s); retrying in %.1fs", error, backoff)
+                logger.warning(
+                    "the kafka consumer could not be made; it is tried again",
+                    extra={"retry_in_ms": round(backoff * 1000)},
+                    exc_info=error,
+                )
                 if self._stop_event.wait(backoff):
                     return
                 backoff = min(backoff * 2, self._max_backoff)
@@ -156,7 +160,11 @@ class EventConsumerThread(threading.Thread):
             try:
                 self._drain(consumer)
             except Exception as error:  # noqa: BLE001 - an outage must not crash the thread
-                logger.warning("kafka consumer loop failed (%s); reconnecting in %.1fs", error, backoff)
+                logger.warning(
+                    "the kafka consumer failed; it is made again",
+                    extra={"retry_in_ms": round(backoff * 1000)},
+                    exc_info=error,
+                )
                 self._stop_event.wait(backoff)
                 backoff = min(backoff * 2, self._max_backoff)
             finally:
@@ -203,7 +211,7 @@ class EventConsumerThread(threading.Thread):
         try:
             behind = self._measure_lag(consumer)
         except Exception as error:  # noqa: BLE001 - knowing the lag must never cost a message
-            logger.debug("the consumer's lag could not be measured (%s)", error)
+            logger.debug("the consumer's lag could not be measured", exc_info=error)
             # Nothing was learned: wait out the interval before asking again.
             self._next_lag_sample = now + self._lag_sample_seconds
             return

@@ -317,7 +317,11 @@ def test_a_broker_that_is_down_at_start_is_retried_with_backoff(caplog) -> None:
         _run(thread)
 
     assert (len(connections), handled) == (3, [1])
-    assert caplog.text.count("kafka consumer connect failed") == 2
+    retried = [record for record in caplog.records if record.name == LOGGER]
+    assert [record.getMessage() for record in retried] == [
+        "the kafka consumer could not be made; it is tried again"
+    ] * 2
+    assert [record.exc_info[0] for record in retried] == [ConnectionError] * 2
 
 
 def test_a_broker_failure_in_the_loop_reconnects_and_carries_on(caplog) -> None:
@@ -336,7 +340,8 @@ def test_a_broker_failure_in_the_loop_reconnects_and_carries_on(caplog) -> None:
 
     assert handled == [1]
     assert (first.closed, second.closed) == (True, True)
-    assert "kafka consumer loop failed" in caplog.text
+    (failed,) = [record for record in caplog.records if record.name == LOGGER]
+    assert failed.getMessage() == "the kafka consumer failed; it is made again"
 
 
 def test_a_thread_stopped_before_it_starts_never_touches_the_broker() -> None:

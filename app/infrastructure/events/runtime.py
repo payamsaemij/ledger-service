@@ -73,9 +73,9 @@ class EventsRuntime:
         await asyncio.to_thread(self._consumer.join, _CONSUMER_JOIN_SECONDS)
         if self._consumer.is_alive():
             logger.error(
-                "the events consumer did not stop within %.0fs; it is a daemon thread"
-                " and ends with the process",
-                _CONSUMER_JOIN_SECONDS,
+                "the events consumer did not stop in time; it is a daemon thread and ends with"
+                " the process",
+                extra={"waited_ms": round(_CONSUMER_JOIN_SECONDS * 1000)},
             )
         self._broker.close()
 
@@ -107,9 +107,11 @@ def start_events_runtime(settings: Settings, session_factory: sessionmaker[Sessi
     )
     consumer.start()
     logger.info(
-        "events runtime started: consuming %s as group %s, publishing to %s",
-        ACCOUNT_EVENTS_TOPIC,
-        ACCOUNT_EVENTS_CONSUMER_GROUP,
-        LEDGER_EVENTS_TOPIC,
+        "events runtime started",
+        extra={
+            "consumed_topic": ACCOUNT_EVENTS_TOPIC,
+            "group": ACCOUNT_EVENTS_CONSUMER_GROUP,
+            "published_topic": LEDGER_EVENTS_TOPIC,
+        },
     )
     return EventsRuntime(publisher_task, consumer, broker)

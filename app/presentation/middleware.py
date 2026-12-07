@@ -1,4 +1,4 @@
-"""The request-id middleware: one id per call, echoed or minted, and one log line per request (CONTRACT-D D1)."""
+"""The middleware of the requests: the id each one is given, and where every one of them is counted, timed and logged."""
 
 import logging
 import re
@@ -11,75 +11,19 @@ from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.infrastructure.http.correlation import request_id_var
-from app.infrastructure.instrumentation import (
-    METRICS_PATH,
-    UNMATCHED,
-    Instrumentation,
-)
-from app.infrastructure.instrumentation import (
-    route_of as route_as_declared,
-)
-
-logger = logging.getLogger(__name__)
+from app.infrastructure.instrumentation import METRICS_PATH, Instrumentation, method_of, route_of
+from app.infrastructure.logging import REQUEST_ID, failure_written
 
 _REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9@._-]{8,128}$")
 
-#: Asked every few seconds by the platform's health checks, at the root and
-#: under the API prefix. A probe that passes says nothing; one that fails is
-#: logged like any other failure.
-_PROBES = ("/health/live", "/health/ready")
-
-
-def route_of(request: Request) -> str:
-    """How a request is named in the logs: the route it took, as the service declares it.
-
-    ``/api/v1/accounts/{account_reference}/statement``, never the path as it was
-    sent — that names an account, and a statement's cursor.
-
-    The rule is the instrumentation's, which the metrics follow too
-    (``app.infrastructure.instrumentation.route_of``). They differ in one
-    case: a request that matched no route keeps its path here, where a line of
-    log harms nothing, and is ``unmatched`` in the metrics, where the values of
-    a label must be known in advance.
-    """
-    named = route_as_declared(request.scope)
-    return request.url.path if named == UNMATCHED else named
-
-
-def report(request: Request, status_code: int, seconds: float, request_id: str) -> None:
-    """The one line a request leaves behind: its route, its status, how long it took, its id.
-
-    Nothing of the request itself is in it: no header, no body. A refusal
-    is a warning — a caller whose secret or scope is wrong says so on every
-    request it makes — and a failure of the service is an error.
-    """
-    route = route_of(request)
-    if status_code < 400 and route.endswith(_PROBES):
-        return
-    if status_code >= 500:
-        level = logging.ERROR
-    elif status_code >= 400:
-        level = logging.WARNING
-    else:
-        level = logging.INFO
-    logger.log(
-        level,
-        "%s %s -> %d in %.0fms (request-id=%s)",
-        request.method,
-        route,
-        status_code,
-        seconds * 1000,
-        request_id,
-    )
-
 
 class RequestIDMiddleware(BaseHTTPMiddleware):
-    """Echo a well-formed incoming X-Request-ID or mint a new one; log the request.
+    """Echo a well-formed incoming X-Request-ID or mint a new one.
 
     The id lands in the request-id contextvar (so future outbound adapters
     forward it, CONTRACT-D D1) and is returned to the caller for tracing.
-    The request is logged once it is answered; a request that ends in an
-    exception is not answered here, and what handles that logs it.
+    The request's line is written by ``RequestLoggingMiddleware``, once the
+    request is over — answered or not.
     """
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
@@ -87,11 +31,20 @@ class RequestIDMiddleware(BaseHTTPMiddleware):
         request_id = incoming if _REQUEST_ID_PATTERN.fullmatch(incoming) else uuid4().hex
         request.state.request_id = request_id
         request_id_var.set(request_id)
-        started = time.perf_counter()
         response = await call_next(request)
         response.headers["X-Request-ID"] = request_id
-        report(request, response.status_code, time.perf_counter() - started, request_id)
         return response
+
+
+logger = logging.getLogger(__name__)
+
+#: What is asked every few seconds by the platform. A probe or a scrape that
+#: passes says nothing; one that fails is logged like any other request.
+_QUIET_WHEN_PASSED = ("/health/live", "/health/ready", "/metrics")
+
+#: Where a handler that answers for a failure leaves the error it answered
+#: for: on the request's state, for the request's line to carry.
+FAILURE = "failure"
 
 
 class RequestMetricsMiddleware:
@@ -137,3 +90,84 @@ class RequestMetricsMiddleware:
             raise
         finally:
             self.instrumentation.request_left(scope, status, time.perf_counter() - began)
+
+
+class RequestLoggingMiddleware:
+    """Write the one line a request leaves behind.
+
+    Written against ASGI itself, like the counting middleware: it wraps
+    nothing and changes nothing, only reads what passes. The line is written
+    once the request is over — answered, or ended in an exception — because
+    that is when the framework has recorded which route was matched.
+
+    Nothing of the request as it was sent is in the line: no header, no body,
+    no query string, and not its path. A request is named by its method and
+    by the route the service declares, and one that matched no route is
+    ``unmatched``. Its id is the one the request-id middleware gave it, which
+    the caller was given in ``X-Request-ID``.
+
+    A refusal is a warning — a caller whose secret or scope is wrong says so
+    on every request it makes — and a failure is an error. A request that
+    ends in an exception leaves its line here, with the exception and its
+    traceback, once: the server does not write it a second time. An exception
+    handler that answers for a failure instead — a ``503`` when the database
+    is away — leaves the error on the request's state (``request.state.failure``),
+    and the line carries it the same way.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        status: int | None = None
+
+        async def answer(message: Message) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+
+        began = time.perf_counter()
+        try:
+            await self.app(scope, receive, answer)
+        except Exception as error:
+            failure_written(error)
+            # What the server answers when nothing else did.
+            _the_line(
+                scope, status if status is not None else 500, time.perf_counter() - began, error
+            )
+            raise
+        if status is not None:
+            # Answered by the service — for a failure, when a handler left it on the request.
+            state = scope.get("state") or {}
+            _the_line(scope, status, time.perf_counter() - began, state.get(FAILURE))
+
+
+def _the_line(scope: Scope, status: int, seconds: float, failure: Exception | None) -> None:
+    """The request's line: its method, route, status, time and id — and the error, when there is one."""
+    route = route_of(scope)
+    if failure is None and status < 400 and route.endswith(_QUIET_WHEN_PASSED):
+        return
+    if failure is not None or status >= 500:
+        level = logging.ERROR
+    elif status >= 400:
+        level = logging.WARNING
+    else:
+        level = logging.INFO
+    fields: dict[str, object] = {
+        "method": method_of(scope),
+        "route": route,
+        "status": status,
+        "duration_ms": round(seconds * 1000),
+    }
+    request_id = (scope.get("state") or {}).get(REQUEST_ID)
+    if request_id is not None:
+        fields[REQUEST_ID] = request_id
+    if failure is None:
+        logger.log(level, "request answered", extra=fields)
+    else:
+        logger.log(level, "request failed", extra=fields, exc_info=failure)

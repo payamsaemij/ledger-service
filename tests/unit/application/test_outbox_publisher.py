@@ -172,7 +172,12 @@ def test_an_event_the_broker_will_never_take_is_abandoned_and_the_rest_go_on(
     assert _sent_numbers(broker) == [1, 3]
     assert outbox.abandoned == {rows[1].event_id: "EventUnpublishableError: the broker refused the record"}
     assert (outbox.failures, outbox.published) == ([], [rows[0].event_id, rows[2].event_id])
-    assert "cannot be published and is abandoned (the broker refused the record)" in caplog.text
+    (line,) = caplog.records
+    assert line.getMessage() == (
+        "an outbox event cannot be published and is abandoned; it waits until it is re-queued"
+    )
+    assert (line.event_id, line.event_type) == (str(rows[1].event_id), rows[1].event_type)
+    assert line.exc_info[1].args[0] == "the broker refused the record"
 
 
 def test_an_abandoned_event_stays_aside_until_it_is_requeued() -> None:
