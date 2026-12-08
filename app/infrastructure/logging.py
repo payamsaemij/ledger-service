@@ -21,11 +21,12 @@ line carries neither id.
 Nothing here may raise into what logged it: a line that cannot be written is
 replaced by one that says so.
 
-One family of loggers is throttled. The Kafka client reports every attempt
+Two families of loggers are throttled. The Kafka client reports every attempt
 to reach its broker in several lines — a connection refused is two errors
 and a warning, a few times a second — and nothing of ours would be readable
 behind it while a broker is away. Its first line always goes through (it
-says why), then at most one every few seconds.
+says why), then at most one every few seconds. OpenTelemetry's exporter is
+held the same way, while the Collector its spans are sent to is away.
 """
 
 from __future__ import annotations
@@ -107,6 +108,10 @@ TEXT_LIMIT = 8_192
 
 #: Seconds between two lines of the Kafka client.
 KAFKA_LINES_EVERY_SECONDS = 5.0
+
+#: Seconds between two lines of OpenTelemetry's exporter, while the Collector
+#: its spans are sent to is away: one batch is tried every five seconds.
+OTEL_LINES_EVERY_SECONDS = 5.0
 
 #: The line uvicorn writes when a request ends in an exception.
 _SERVER_FAILURE = "Exception in ASGI application"
@@ -281,11 +286,12 @@ def the_log_handler(
     stream: TextIO | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> logging.Handler:
-    """The service's lines to its standard output: each one object of the standard, no flood from the Kafka client, and no failure written twice."""
+    """The service's lines to its standard output: each one object of the standard, no flood from a client that floods, and no failure written twice."""
     handler = logging.StreamHandler(stream if stream is not None else sys.stdout)
     handler.setFormatter(JsonFormatter(service))
     # In this order: a line that is held back needs no request id.
     handler.addFilter(Throttled("kafka", KAFKA_LINES_EVERY_SECONDS, clock=clock))
+    handler.addFilter(Throttled("opentelemetry", OTEL_LINES_EVERY_SECONDS, clock=clock))
     handler.addFilter(NotRepeated())
     handler.addFilter(InRequest(request_id))
     handler.addFilter(InSpan())

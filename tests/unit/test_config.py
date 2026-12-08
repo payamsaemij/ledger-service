@@ -251,6 +251,52 @@ def test_no_failure_prints_a_secret_even_in_the_whole_traceback(changes) -> None
         assert secret[:12] not in printed
 
 
+class TestWhereTheSpansAreSent:
+    """``OTEL_EXPORTER_OTLP_ENDPOINT``: an address over HTTP, and nothing else in it."""
+
+    @pytest.mark.parametrize(
+        "written", ["http://127.0.0.1:4318", "https://collector.example:4318/", "  http://host "]
+    )
+    def test_an_address_over_http_is_taken_as_written(self, written: str) -> None:
+        settings = _settings(
+            service_tokens=_services(**{"svc-one": ONE}), otel_exporter_otlp_endpoint=written
+        )
+
+        assert settings.otel_exporter_otlp_endpoint == written.strip()
+
+    @pytest.mark.parametrize(
+        "written",
+        [
+            "127.0.0.1:4318",
+            "collector:4318",
+            "ftp://127.0.0.1:4318",
+            "http://",
+            "http://a-user:a-secret@127.0.0.1:4318",
+            "http://127.0.0.1:4318?token=a-secret",
+            "http://127.0.0.1:4318#a-secret",
+            "http://[broken",
+        ],
+    )
+    def test_anything_else_is_refused_and_what_was_given_is_not_repeated(self, written: str) -> None:
+        with pytest.raises(ValidationError, match="OTEL_EXPORTER_OTLP_ENDPOINT is a base URL") as refused:
+            _settings(service_tokens=_services(**{"svc-one": ONE}), otel_exporter_otlp_endpoint=written)
+
+        assert "a-secret" not in str(refused.value)
+
+    @pytest.mark.parametrize("written", [None, "", "   "])
+    def test_nothing_or_empty_is_as_unset(self, written: str | None) -> None:
+        settings = _settings(
+            service_tokens=_services(**{"svc-one": ONE}), otel_exporter_otlp_endpoint=written
+        )
+
+        assert settings.otel_exporter_otlp_endpoint is None
+
+    def test_it_is_read_from_the_environment(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")
+
+        assert Settings().otel_exporter_otlp_endpoint == "http://127.0.0.1:4318"
+
+
 class TestTheExampleEnvFile:
     """What a new developer copies to ``.env``: the whole truth about the settings."""
 

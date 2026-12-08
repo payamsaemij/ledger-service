@@ -1,18 +1,33 @@
-"""The middleware of the requests: the id each one is given, and where every one of them is counted, timed and logged."""
+"""The middleware of the requests: the id each one is given, and where every one of them is counted, timed, logged and traced."""
 
 import logging
 import re
 import time
 from uuid import uuid4
 
+from opentelemetry import trace
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.infrastructure.http.correlation import request_id_var
-from app.infrastructure.instrumentation import METRICS_PATH, Instrumentation, method_of, route_of
+from app.infrastructure.instrumentation import (
+    METRICS_PATH,
+    UNMATCHED,
+    Instrumentation,
+    method_of,
+    route_of,
+)
 from app.infrastructure.logging import REQUEST_ID, failure_written
+from app.infrastructure.tracing import (
+    ERROR_TYPE,
+    METHOD,
+    ROUTE,
+    SCHEME,
+    STATUS_CODE,
+    Tracing,
+)
 
 _REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9@._-]{8,128}$")
 
@@ -40,7 +55,8 @@ logger = logging.getLogger(__name__)
 
 #: What is asked every few seconds by the platform. A probe or a scrape that
 #: passes says nothing; one that fails is logged like any other request.
-_QUIET_WHEN_PASSED = ("/health/live", "/health/ready", "/metrics")
+PROBES = ("/health/live", "/health/ready")
+_QUIET_WHEN_PASSED = (*PROBES, "/metrics")
 
 #: Where a handler that answers for a failure leaves the error it answered
 #: for: on the request's state, for the request's line to carry.
@@ -171,3 +187,92 @@ def _the_line(scope: Scope, status: int, seconds: float, failure: Exception | No
         logger.log(level, "request answered", extra=fields)
     else:
         logger.log(level, "request failed", extra=fields, exc_info=failure)
+
+
+class RequestTracingMiddleware:
+    """Make one span of a request, open around all of its handling.
+
+    Written against ASGI itself, like the counting and the logging middleware,
+    and outermost of them all: the request's line is written inside the span,
+    so that the line carries the trace's id and the span's. It wraps nothing
+    and changes nothing, only reads what passes.
+
+    Nothing of the request as it was sent is on the span — no header, no body,
+    no query string, and not its path. A request is named by its method and by
+    the route the service declares, as its line is, and one that matched no
+    route is ``unmatched``. A probe and a scrape are not traced at all.
+
+    An exception puts its type on the span and never its message. A failure —
+    an exception, or an answer of ``500`` or more — is a span in error.
+
+    Where no endpoint was configured, no span is made and this changes nothing.
+    """
+
+    def __init__(self, app: ASGIApp, *, tracing: Tracing) -> None:
+        self.app = app
+        self.tracing = tracing
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        tracer = self.tracing.tracer
+        if scope["type"] != "http" or tracer is None or _is_asked_often(scope["path"]):
+            await self.app(scope, receive, send)
+            return
+
+        status: int | None = None
+
+        async def answer(message: Message) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+
+        method = method_of(scope)
+        span = tracer.start_span(
+            method,
+            kind=trace.SpanKind.SERVER,
+            attributes={METHOD: method, SCHEME: scope.get("scheme", "http")},
+            record_exception=False,
+            set_status_on_exception=False,
+        )
+        failure: Exception | None = None
+        # The span is the current one for all that follows: the request's line
+        # is written inside it, and each statement's span is made under it.
+        with trace.use_span(span, end_on_exit=False):
+            try:
+                await self.app(scope, receive, answer)
+            except Exception as error:
+                failure = error
+                raise
+            finally:
+                _the_span_is_closed(span, scope, method, status, failure)
+
+
+def _is_asked_often(path: str) -> bool:
+    """Whether a path is a probe's or a scrape's — what is not traced, as it says nothing in the log.
+
+    Read before the request is routed, so by its last words alone: the ledger's
+    probes are asked at the root and under ``/api/v1``, and its metrics are
+    scraped at both.
+    """
+    return path.endswith(_QUIET_WHEN_PASSED)
+
+
+def _the_span_is_closed(
+    span: trace.Span, scope: Scope, method: str, status: int | None, failure: Exception | None
+) -> None:
+    """End the request's span, once the framework has recorded which route was matched."""
+    route = route_of(scope)
+    span.update_name(f"{method} {route}")
+    if route != UNMATCHED:
+        span.set_attribute(ROUTE, route)
+    if status is not None:
+        span.set_attribute(STATUS_CODE, status)
+    if failure is None:
+        # Answered for a failure by a handler, which left the error on the request.
+        failure = (scope.get("state") or {}).get(FAILURE)
+    if failure is not None or (status is not None and status >= 500):
+        span.set_attribute(
+            ERROR_TYPE, type(failure).__name__ if failure is not None else str(status)
+        )
+        span.set_status(trace.StatusCode.ERROR)
+    span.end()

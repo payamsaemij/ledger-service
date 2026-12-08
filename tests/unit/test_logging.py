@@ -42,6 +42,7 @@ from app.infrastructure.logging import (
     ENVELOPE,
     KAFKA_LINES_EVERY_SECONDS,
     LEVELS,
+    OTEL_LINES_EVERY_SECONDS,
     REDACTED,
     REQUEST_ID,
     SENSITIVE,
@@ -72,6 +73,10 @@ ROOT = Path(__file__).resolve().parents[2]
 SERVICE = "the-service"
 OWN = "app.logging-test"
 KAFKA_LOGGERS = ("kafka.conn", "kafka.client")
+OTEL_LOGGERS = (
+    "opentelemetry.exporter.otlp.proto.http.trace_exporter",
+    "opentelemetry.sdk.trace.export",
+)
 AN_ID = "trace-12345678"
 
 current: contextvars.ContextVar[str | None] = contextvars.ContextVar("request_id", default=None)
@@ -899,6 +904,36 @@ def test_the_window_belongs_to_the_whole_family_and_to_nothing_else() -> None:
 
     assert throttle.filter(kafka) is True
     assert [throttle.filter(kafka), throttle.filter(ours)] == [False, True]
+
+
+# --- a collector that is away ---
+
+
+def test_a_collector_that_is_away_is_heard_of_once_a_window_and_ours_is_never_held_back() -> None:
+    """One batch is tried every five seconds, and a try is a few lines: the first line of each storm goes through."""
+    with a_log(names=(*OTEL_LOGGERS, OWN)) as sink:
+        for attempt in range(5):
+            logging.getLogger(OTEL_LOGGERS[0]).warning("transient error, try %d", attempt)
+            logging.getLogger(OTEL_LOGGERS[1]).error("the batch of try %d was not sent", attempt)
+        logging.getLogger(OWN).error("a reconciliation failed")
+
+    assert [(line["logger"], line["message"]) for line in read(sink.getvalue())] == [
+        (OTEL_LOGGERS[0], "transient error, try 0"),
+        (OWN, "a reconciliation failed"),
+    ]
+
+
+def test_a_collector_that_comes_back_is_heard_of_within_one_window() -> None:
+    now, clock = [100.0], (lambda: now[0])
+    with a_log(names=OTEL_LOGGERS, clock=clock) as sink:
+        logging.getLogger(OTEL_LOGGERS[0]).warning("transient error")
+        now[0] += OTEL_LINES_EVERY_SECONDS
+        logging.getLogger(OTEL_LOGGERS[0]).info("the batch was sent")
+
+    assert [line["message"] for line in read(sink.getvalue())] == [
+        "transient error",
+        "the batch was sent",
+    ]
 
 
 # --- the server's own line ---
