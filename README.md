@@ -917,6 +917,9 @@ change it.
 - It carries the **request id** the caller was given in `X-Request-ID` (the
   caller's own, when it sent a well-formed one): the id to quote, and to
   look for in the log of every service the request went through.
+- A line written while a span is open carries the trace's `trace_id` and the
+  span's `span_id` after it, read from OpenTelemetry's context. No span is
+  open in the service until it is instrumented, so no line carries them yet.
 - A refusal is a `warning` — a caller with a wrong secret or a wrong scope
   says so on every request it makes — and a failure an `error`. The health
   probes and the scrapes of the metrics, at the root and under the API

@@ -13,6 +13,11 @@ there are the event's own fields. A message is a fixed phrase and what varies
 is a field, so a field that holds what the service must not write — a
 password, a token — is known by its name, and left out.
 
+A line written while a span is open carries the trace's ``trace_id`` and the
+span's own ``span_id``, right after the request's. They are read from
+OpenTelemetry's API, where it is installed and a span is open: with neither, a
+line carries neither id.
+
 Nothing here may raise into what logged it: a line that cannot be written is
 replaced by one that says so.
 
@@ -51,6 +56,16 @@ ENVELOPE = ("timestamp", "level", "service_name", "logger", "message")
 #: The field that names the request a line belongs to. It is in every line
 #: written while a request is being served, and in no other.
 REQUEST_ID = "request_id"
+
+#: The two fields that join a line to its trace: the trace's id and the id of
+#: the span open where the line is written, as W3C names them. They are on
+#: every line written while a span is open, and on no other, after the
+#: request's id; and they come from the span, and from nowhere else.
+TRACE_ID = "trace_id"
+SPAN_ID = "span_id"
+
+#: The three ids of a line, each the line's own and never an event's field.
+THE_IDS = (REQUEST_ID, TRACE_ID, SPAN_ID)
 
 #: What stands in for a value the service must not write.
 REDACTED = "[redacted]"
@@ -186,6 +201,36 @@ class InRequest(logging.Filter):
         return True
 
 
+def span_open() -> tuple[str, str] | None:
+    """The span open where this is asked: its trace's id and its own, as W3C writes them.
+
+    Read through OpenTelemetry's API, and only where it is installed: without
+    it a line carries neither id, as it carries neither where no span is open.
+    """
+    try:
+        from opentelemetry import trace
+    except ImportError:
+        return None
+    context = trace.get_current_span().get_span_context()
+    if not context.is_valid:
+        return None
+    return f"{context.trace_id:032x}", f"{context.span_id:016x}"
+
+
+class InSpan(logging.Filter):
+    """Puts the two ids of the span open on every line written while it is."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            open_ = span_open()
+        except Exception:  # noqa: BLE001 - nothing of the log raises into what logged
+            open_ = None
+        if open_ is not None:
+            setattr(record, TRACE_ID, open_[0])
+            setattr(record, SPAN_ID, open_[1])
+        return True
+
+
 class Throttled(logging.Filter):
     """Passes every record, except that loggers named ``prefix``… get one line every ``seconds``.
 
@@ -243,6 +288,7 @@ def the_log_handler(
     handler.addFilter(Throttled("kafka", KAFKA_LINES_EVERY_SECONDS, clock=clock))
     handler.addFilter(NotRepeated())
     handler.addFilter(InRequest(request_id))
+    handler.addFilter(InSpan())
     return handler
 
 
@@ -289,8 +335,11 @@ def _line_of(record: logging.LogRecord, service: str) -> dict[str, Any]:
     attributes = vars(record)
     if REQUEST_ID in attributes:
         line[REQUEST_ID] = attributes[REQUEST_ID]
+    for name in (TRACE_ID, SPAN_ID):
+        if name in attributes:
+            line[name] = attributes[name]
     for name, value in attributes.items():
-        if name not in _RECORD_OWN and name not in ENVELOPE and name != REQUEST_ID:
+        if name not in _RECORD_OWN and name not in ENVELOPE and name not in THE_IDS:
             line[name] = value
     if record.exc_info:
         line.update(_exception_of(record))
