@@ -881,6 +881,7 @@ out: it asks under its operation ids, and sends again what is not recorded.
 | `RECONCILIATION_INTERVAL_SECONDS` | `60` | how often the ledger is reconciled |
 | `RESERVATION_SWEEP_ENABLED` | `true` | the periodic sweep for lapsed holds |
 | `RESERVATION_SWEEP_INTERVAL_SECONDS` | `30` | how often |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | — | where the service's spans are sent: the Collector's OTLP/HTTP endpoint, a base URL over `http` or `https`. Empty, no span is made ([Tracing](#tracing)) |
 
 `.env.example` carries each with the same explanation as the code; a test
 fails if the example names a setting that does not exist, leaves out one the
@@ -918,8 +919,9 @@ change it.
   caller's own, when it sent a well-formed one): the id to quote, and to
   look for in the log of every service the request went through.
 - A line written while a span is open carries the trace's `trace_id` and the
-  span's `span_id` after it, read from OpenTelemetry's context. No span is
-  open in the service until it is instrumented, so no line carries them yet.
+  span's `span_id` after it, read from OpenTelemetry's context: every line of
+  a request, while the service sends its spans somewhere
+  ([Tracing](#tracing)).
 - A refusal is a `warning` — a caller with a wrong secret or a wrong scope
   says so on every request it makes — and a failure an `error`. The health
   probes and the scrapes of the metrics, at the root and under the API
@@ -940,7 +942,8 @@ outage does not bury the log. Reconciliation says in a line whether the
 ledger is consistent, and a message that could not be applied is written
 once as a dead letter, with its deliveries and the reason. The Kafka client,
 which reports every reconnect in several lines, is held to its first line and
-then one every 5 seconds.
+then one every 5 seconds; and so is OpenTelemetry's exporter while the
+Collector its spans are sent to is away.
 
 An event says what was done to an account — opened, its status changed,
 closed — by its reference and never with its balance.
@@ -955,6 +958,46 @@ tests reads the code under `app/` and fails on a `print`, on a message built
 from values, or on a field named after the line itself — and
 `tests/api/test_logging_api.py` and `tests/api/test_request_logging.py`
 read what the real application writes.
+
+## Tracing
+
+The service makes a span for OpenTelemetry from the moment
+`OTEL_EXPORTER_OTLP_ENDPOINT` says where its spans go — the Collector of the
+observability stack, over OTLP/HTTP. Until then no span is made, and the
+service spends nothing on one. The conventions are the platform's traces
+standard: `banking-observability/docs/standards/traces.md`.
+
+Two spans are made, both by the service itself:
+
+- **One for each request**, open around the whole of its handling: the
+  request's line is written inside it, so the line carries the trace's id
+  and the span's, and Grafana joins the two. It is named by the request's
+  **method and route as the service declares it** (`GET
+  /api/v1/accounts/{account_reference}/balance`) and carries its status.
+  The health probes and the scrapes of the metrics are not traced.
+- **One for each database statement** made inside a request, named by its
+  verb (`SELECT`, `INSERT`, `UPDATE`, `DELETE`), under the request's span.
+
+Never on a span: the path of a request as it was sent (no account number,
+no operation id), its query, a header or a body; the text of a statement and
+what it was given; the message of an exception. A failed statement and a
+failed request are spans in error, named by the **type** of what raised.
+
+Every span says whose it is — `service.name` is `ledger-service`, the name
+it has in Compose, in Prometheus and in its log — and the version of the code.
+Spans are sent in batches, every five seconds and at shutdown; a shutdown
+waits for no more than two seconds for a Collector that is away.
+
+A statement made outside a request — by the sweep, the reconciliation, the
+outbox — has no span: it would be a trace of its own, named by a verb alone.
+The context of a request is not yet carried from a caller to the ledger nor
+into a Kafka message: that is the next issue of the platform.
+
+`app/infrastructure/tracing.py` holds the provider and the statement's span;
+`RequestTracingMiddleware` in `app/presentation/middleware.py` holds the
+request's; `tests/unit/test_tracing.py` and `tests/api/test_tracing_api.py`
+hold the service to the standard, reading what a Collector of the test's own
+was sent.
 
 ## Tests
 

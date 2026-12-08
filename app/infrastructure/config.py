@@ -3,6 +3,7 @@
 import json
 import re
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -141,6 +142,12 @@ class Settings(BaseSettings):
     reservation_sweep_enabled: bool = True
     reservation_sweep_interval_seconds: float = Field(default=30.0, gt=0)
 
+    # --- Tracing (banking-observability, docs/standards/traces.md) ---
+    # Where the service's spans are sent: the Collector's OTLP/HTTP endpoint, a
+    # base URL over HTTP or HTTPS — `/v1/traces` is added to it. Unset or empty,
+    # no span is made, and a request's line carries no trace's id.
+    otel_exporter_otlp_endpoint: str | None = None
+
     # --- Service-to-service authentication and authorization ---
     # Each service that calls the ledger has a secret of its own, sent as the
     # X-Service-Token header, and a set of scopes saying what it may do.
@@ -157,6 +164,35 @@ class Settings(BaseSettings):
     service_tokens: str = Field(repr=False, exclude=True)
 
     _services: dict[str, ServiceCredential] = PrivateAttr(init=False)
+
+    @field_validator("otel_exporter_otlp_endpoint")
+    @classmethod
+    def _the_endpoint_is_an_address(cls, endpoint: str | None) -> str | None:
+        """Over HTTP or HTTPS, to a host, and an address alone: no user name, no query, no fragment.
+
+        Empty is as unset. What was given is not repeated in the error: an
+        address can hold a credential in its user name.
+        """
+        if endpoint is None or not endpoint.strip():
+            return None
+        try:
+            parsed = urlsplit(endpoint)
+        except ValueError:
+            parsed = None
+        if (
+            parsed is None
+            or parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError(
+                "OTEL_EXPORTER_OTLP_ENDPOINT is a base URL over http or https, to a host, with no user"
+                " name, query or fragment: http://127.0.0.1:4318"
+            ) from None
+        return endpoint.strip()
 
     @model_validator(mode="after")
     def _the_services_are_read(self) -> Settings:
