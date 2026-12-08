@@ -291,10 +291,19 @@ class TestWhereTheSpansAreSent:
 
         assert settings.otel_exporter_otlp_endpoint is None
 
-    def test_it_is_read_from_the_environment(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")
+    @pytest.mark.parametrize(
+        ("written", "read"), [("http://127.0.0.1:4318", "http://127.0.0.1:4318"), ("", None)]
+    )
+    def test_it_is_read_from_the_environment(
+        self, monkeypatch: pytest.MonkeyPatch, written: str, read: str | None
+    ) -> None:
+        # An empty variable — what `.env.example` carries — is as unset. Built
+        # without any file and with what the settings require given here, so
+        # that it holds whatever the environment of a run names.
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", written)
+        settings = _settings(service_tokens=_services(**{"svc-one": ONE}))
 
-        assert Settings().otel_exporter_otlp_endpoint == "http://127.0.0.1:4318"
+        assert settings.otel_exporter_otlp_endpoint == read
 
 
 class TestTheExampleEnvFile:
