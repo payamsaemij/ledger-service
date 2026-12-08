@@ -31,10 +31,13 @@ import pytest
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.testclient import TestClient
+from opentelemetry import trace
+from opentelemetry.context import attach, detach
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 
+from app.infrastructure import logging as the_logging
 from app.infrastructure.logging import (
     ENVELOPE,
     KAFKA_LINES_EVERY_SECONDS,
@@ -42,7 +45,9 @@ from app.infrastructure.logging import (
     REDACTED,
     REQUEST_ID,
     SENSITIVE,
+    SPAN_ID,
     TEXT_LIMIT,
+    TRACE_ID,
     InRequest,
     JsonFormatter,
     NotRepeated,
@@ -50,12 +55,14 @@ from app.infrastructure.logging import (
     configure_logging,
     failure_written,
     is_sensitive,
+    span_open,
     the_log_handler,
 )
 from app.presentation.middleware import RequestLoggingMiddleware
 from tests.support.logging import (
     TIMESTAMP,
     assert_all_beside_the_standard,
+    assert_beside_the_standard,
     lines_of,
     one_line,
     read,
@@ -74,11 +81,13 @@ LOG_KEYWORDS = {"extra", "exc_info", "stack_info", "stacklevel"}
 #: What a call named like a log call and not being one says on its line.
 NOT_A_LOG_CALL = "# not a log call"
 #: What a field may not be named after: the logging module refuses the first
-#: kind when the line is made, and the formatter keeps the second for the envelope.
+#: kind when the line is made, the formatter keeps the second for the envelope,
+#: and the trace's two ids come from the span open, and from nowhere else.
 TAKEN = (
     frozenset(vars(logging.LogRecord("a", 0, "b", 0, "c", None, None)))
     | {"message", "asctime"}
     | set(ENVELOPE)
+    | {TRACE_ID, SPAN_ID}
 )
 
 
@@ -549,6 +558,130 @@ def test_a_reader_of_the_id_that_fails_keeps_the_line_from_being_lost() -> None:
     assert list(the_line(sink, "said while the reader was broken")) == list(ENVELOPE)
 
 
+# --- the trace ---
+
+#: A trace's id and a span's, as W3C writes them.
+A_TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
+A_SPAN = "00f067aa0ba902b7"
+
+
+@contextmanager
+def a_span(trace_id: str = A_TRACE, span_id: str = A_SPAN) -> Iterator[None]:
+    """A span open for the block, where OpenTelemetry looks for the one that is open.
+
+    It records nothing, for no tracer is set up: it is there for its two ids,
+    as a span of the service is once it is instrumented.
+
+    OpenTelemetry's API is in a service by FastAPI's own dependency on it. The
+    span is read through it as the service reads one, and not through a stand-in.
+    """
+    span = trace.NonRecordingSpan(
+        trace.SpanContext(int(trace_id, 16), int(span_id, 16), is_remote=False)
+    )
+    token = attach(trace.set_span_in_context(span))
+    try:
+        yield
+    finally:
+        detach(token)
+
+
+def test_every_line_written_while_a_span_is_open_carries_its_two_ids_and_no_other_line_does() -> None:
+    def in_a_worker() -> None:
+        logging.getLogger(OWN).info("in a worker thread")
+
+    with a_log() as sink:
+        logging.getLogger(OWN).info("outside any span")
+        with a_span():
+            logging.getLogger(OWN).info("inside the span")
+            # A worker the context was copied to sees the span as the request does.
+            worker = threading.Thread(target=contextvars.copy_context().run, args=(in_a_worker,))
+            worker.start()
+            worker.join()
+        logging.getLogger(OWN).info("after the span")
+
+    lines = read(sink.getvalue())
+    assert [line["message"] for line in lines] == [
+        "outside any span",
+        "inside the span",
+        "in a worker thread",
+        "after the span",
+    ]
+    assert [line.get(TRACE_ID) for line in lines] == [None, A_TRACE, A_TRACE, None]
+    assert [line.get(SPAN_ID) for line in lines] == [None, A_SPAN, A_SPAN, None]
+    assert list(lines[1]) == [*ENVELOPE, TRACE_ID, SPAN_ID]
+
+
+def test_the_two_ids_follow_the_requests_id_and_the_events_fields_follow_them() -> None:
+    with a_log() as sink:
+        with a_span():
+            logging.getLogger(OWN).info("a background pass", extra={"event_id": "e-1"})
+            token = current.set(AN_ID)
+            logging.getLogger(OWN).info("said in both", extra={"event_id": "e-2"})
+            current.reset(token)
+
+    lines = read(sink.getvalue())
+    assert list(lines[0]) == [*ENVELOPE, TRACE_ID, SPAN_ID, "event_id"]
+    assert list(lines[1]) == [*ENVELOPE, REQUEST_ID, TRACE_ID, SPAN_ID, "event_id"]
+
+
+def test_the_span_is_read_from_opentelemetry_as_w3c_names_its_two_ids() -> None:
+    # Nothing is open here, as nothing is in a service before it is instrumented.
+    assert span_open() is None
+    with a_span():
+        assert span_open() == (A_TRACE, A_SPAN)
+    with a_span(trace_id="f" * 32, span_id="1"):
+        assert span_open() == ("f" * 32, "0" * 15 + "1")
+
+
+def test_where_opentelemetry_is_not_installed_no_line_carries_the_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A module found as None is what an import finds where nothing is installed.
+    monkeypatch.setitem(sys.modules, "opentelemetry", None)
+    assert span_open() is None
+
+    with a_log() as sink:
+        with a_span():
+            logging.getLogger(OWN).info("said where the API is not installed")
+
+    assert list(the_line(sink, "said where the API is not installed")) == list(ENVELOPE)
+
+
+def test_a_reader_of_the_span_that_fails_keeps_the_line_from_being_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken() -> tuple[str, str] | None:
+        raise RuntimeError("nothing knows the span here")
+
+    monkeypatch.setattr(the_logging, "span_open", broken)
+    with a_log() as sink:
+        logging.getLogger(OWN).info("said while the reader was broken")
+
+    assert list(the_line(sink, "said while the reader was broken")) == list(ENVELOPE)
+
+
+def test_the_rule_refuses_an_id_that_is_not_as_w3c_writes_it_or_is_out_of_its_place() -> None:
+    shaped = written(logging.INFO, "a thing happened", **{TRACE_ID: A_TRACE, SPAN_ID: A_SPAN})
+    assert_beside_the_standard(shaped, SERVICE)
+
+    for wrong in (
+        {**shaped, TRACE_ID: A_TRACE.upper()},
+        {**shaped, TRACE_ID: "not-an-id"},
+        {**shaped, SPAN_ID: "00f067aa"},
+        {name: value for name, value in shaped.items() if name != TRACE_ID},  # a span of no trace
+    ):
+        with pytest.raises(AssertionError):
+            assert_beside_the_standard(wrong, SERVICE)
+    # Out of their place: after an event's field, or before the request's id.
+    envelope = dict(list(shaped.items())[:5])
+    for line in (
+        {**envelope, "event_id": "e-1", TRACE_ID: A_TRACE, SPAN_ID: A_SPAN},
+        {**envelope, TRACE_ID: A_TRACE, SPAN_ID: A_SPAN, REQUEST_ID: AN_ID},
+    ):
+        with pytest.raises(AssertionError, match="out of their order"):
+            assert_beside_the_standard(line, SERVICE)
+
+
 # --- exceptions ---
 
 
@@ -865,6 +998,51 @@ def test_a_request_leaves_one_line_with_its_method_route_status_time_and_id(
     # The path as it was sent is not in the request's line.
     assert "abc" not in json.dumps(line)
     assert len(lines) == 2
+
+
+def test_a_request_served_inside_a_span_leaves_its_line_with_the_three_ids() -> None:
+    async def in_a_span(scope, receive, send) -> None:
+        # What the tracing middleware is: a span open around the whole of the
+        # request, outside the middleware that writes its line.
+        with a_span():
+            await an_application()(scope, receive, send)
+
+    sink = io.StringIO()
+    handler = the_log_handler(SERVICE, request_id=current.get, stream=sink)
+    own = logging.getLogger("app")
+    level = own.level
+    own.setLevel(logging.INFO)
+    logging.getLogger().addHandler(handler)
+    try:
+        client = TestClient(in_a_span, raise_server_exceptions=False)
+        answered = client.get("/api/v1/things/abc", headers={"X-Request-ID": AN_ID})
+    finally:
+        logging.getLogger().removeHandler(handler)
+        own.setLevel(level)
+        handler.close()
+
+    assert answered.status_code == 200
+    lines = assert_all_beside_the_standard(sink.getvalue(), SERVICE)
+    line = one_line(lines, "request answered")
+    assert list(line) == [
+        *ENVELOPE,
+        REQUEST_ID,
+        TRACE_ID,
+        SPAN_ID,
+        "method",
+        "route",
+        "status",
+        "duration_ms",
+    ]
+    assert (line[REQUEST_ID], line[TRACE_ID], line[SPAN_ID]) == (AN_ID, A_TRACE, A_SPAN)
+    # What the route wrote while serving the request carries the same three.
+    assert list(one_line(lines, "a thing was read")) == [
+        *ENVELOPE,
+        REQUEST_ID,
+        TRACE_ID,
+        SPAN_ID,
+        "thing_id",
+    ]
 
 
 def test_a_request_with_no_id_of_its_own_is_given_one(

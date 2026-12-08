@@ -17,6 +17,8 @@ from app.infrastructure.logging import (
     LEVELS,
     REDACTED,
     REQUEST_ID,
+    SPAN_ID,
+    TRACE_ID,
     is_sensitive,
     the_log_handler,
 )
@@ -25,6 +27,12 @@ from app.infrastructure.logging import (
 TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
 #: A field's name: lower-case words joined by underscores.
 FIELD = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$")
+#: A trace's id and a span's, as W3C writes them: sixteen bytes and eight, in hex.
+W3C_TRACE_ID = re.compile(r"^[0-9a-f]{32}$")
+W3C_SPAN_ID = re.compile(r"^[0-9a-f]{16}$")
+#: What a line begins with, in this order: the fields of every line, and what
+#: joins it to a request and to a trace. The event's fields follow.
+HEAD = (*ENVELOPE, REQUEST_ID, TRACE_ID, SPAN_ID)
 
 
 def read(output: str) -> list[dict[str, Any]]:
@@ -46,10 +54,27 @@ def one_line(lines: list[dict[str, Any]], message: str) -> dict[str, Any]:
     return found[0]
 
 
+def _as_w3c(value: object, shape: re.Pattern[str]) -> bool:
+    return isinstance(value, str) and shape.fullmatch(value) is not None
+
+
 def assert_beside_the_standard(line: dict[str, Any], service: str) -> None:
-    """The five fields are there and right, every field is named as a field is, and no secret is written."""
+    """The five fields are there and right, and in their place are the ids that join the line;
+    every field is named as a field is, and no secret is written.
+    """
     missing = sorted(set(ENVELOPE) - set(line))
     assert not missing, f"the line lacks {missing}: {line}"
+    own = [name for name in HEAD if name in line]
+    assert list(line)[: len(own)] == own, f"the line's own fields are out of their order: {list(line)}"
+    if TRACE_ID in line:
+        assert _as_w3c(line[TRACE_ID], W3C_TRACE_ID), (
+            f"trace_id is not as W3C writes one: {line[TRACE_ID]!r}"
+        )
+    if SPAN_ID in line:
+        assert TRACE_ID in line, "a line carries a span of no trace"
+        assert _as_w3c(line[SPAN_ID], W3C_SPAN_ID), (
+            f"span_id is not as W3C writes one: {line[SPAN_ID]!r}"
+        )
     assert TIMESTAMP.fullmatch(line["timestamp"]), line["timestamp"]
     assert line["level"] in LEVELS, line["level"]
     assert line["service_name"] == service, line["service_name"]
