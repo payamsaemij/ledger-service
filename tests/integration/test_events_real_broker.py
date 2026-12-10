@@ -19,6 +19,7 @@ from sqlalchemy import text
 from app.application.ledger.events.account_events import AccountLifecycleHandler
 from app.application.ledger.events.envelope import parse_event
 from app.application.ledger.events.outbox_publisher import OutboxPublisher
+from app.infrastructure.db.engine import create_db_engine, create_session_factory
 from app.infrastructure.db.repositories.dead_letter_event import SqlAlchemyDeadLetterStore
 from app.infrastructure.db.repositories.outbox_event import SqlAlchemyEventOutbox
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
@@ -26,6 +27,9 @@ from app.infrastructure.events.broker import KafkaEventBroker
 from app.infrastructure.events.consumer import EventConsumerThread, behind_the_end
 from tests.support.database import count
 from tests.support.events import (
+    A_CALLERS_SPAN,
+    A_TRACE,
+    A_TRACE_PARENT,
     ALICES_NUMBER,
     CAROLS_NUMBER,
     account_opened,
@@ -33,6 +37,7 @@ from tests.support.events import (
 )
 from tests.support.kafka import bootstrap_servers, broker_is_reachable, own_group, own_topic
 from tests.support.schema import read_row
+from tests.support.tracing import CLIENT, CONSUMER, Kept, assert_beside_the_standard, the_span
 from tests.support.versions import opening_v2
 
 _WAIT_SECONDS = 30.0
@@ -53,7 +58,14 @@ def _publish(broker: str, topic: str, key: str, envelope: dict) -> None:
 
 
 def _consume_until(
-    bootstrap: str, topic: str, handler, done: threading.Event, group: str, session_factory
+    bootstrap: str,
+    topic: str,
+    handler,
+    done: threading.Event,
+    group: str,
+    session_factory,
+    *,
+    tracing=None,
 ) -> None:
     """Run a consumer group until ``done`` is set; stop it either way."""
     consumer = EventConsumerThread(
@@ -63,6 +75,7 @@ def _consume_until(
         handler=handler,
         handler_name=AccountLifecycleHandler.handler_name,
         dead_letters=SqlAlchemyDeadLetterStore(session_factory),
+        tracing=tracing,
     )
     consumer.start()
     try:
@@ -165,6 +178,58 @@ class TestConsumingAccountEvents:
             assert _account_status(engine, CAROLS_NUMBER) == "PENDING_ACTIVATION"
             assert count(engine, "ledger_accounts") == 1  # nothing of the newer opening was applied
 
+    def test_a_record_is_handled_in_the_trace_its_header_names(
+        self, kafka, session_factory, engine, settings
+    ) -> None:
+        """What the broker carries: the header a record is published with is the one the
+        delivery reads — and the handling's statements run under the message's span."""
+        with own_topic(kafka) as topic:
+            kept = Kept()
+            # An engine of this test's own, watched by its tracing: the suite's is
+            # shared by every test of the session.
+            watched = create_db_engine(settings)
+            kept.tracing.watch_database(watched)
+            in_the_trace = create_session_factory(watched)
+            opened = account_opened(uuid4(), ALICES_NUMBER, occurred_at=at(0))
+            try:
+                KafkaEventBroker(kafka).publish(
+                    topic, opened["aggregate_id"], opened, trace_parent=A_TRACE_PARENT
+                )
+                ledger = AccountLifecycleHandler(lambda: SqlAlchemyUnitOfWork(in_the_trace))
+                done = threading.Event()
+
+                def handler(envelope: dict) -> None:
+                    ledger.handle(envelope)
+                    done.set()
+
+                _consume_until(
+                    kafka,
+                    topic,
+                    handler,
+                    done,
+                    own_group("ledger-it-in-a-trace"),
+                    in_the_trace,
+                    tracing=kept.tracing,
+                )
+            finally:
+                watched.dispose()
+
+            message = the_span(kept.spans, f"process {topic}")
+            statements = [span for span in kept.spans if span["kind"] == CLIENT]
+            assert (message["kind"], message["trace_id"], message["parent_span_id"]) == (
+                CONSUMER,
+                A_TRACE,
+                A_CALLERS_SPAN,
+            )
+            # The message's span and the handling's statements, nothing else: each statement
+            # under it, in the trace the record came in, and named by its verb alone.
+            assert {"INSERT", "SELECT"} <= {span["name"] for span in statements}
+            assert len(kept.spans) == len(statements) + 1
+            assert {(span["trace_id"], span["parent_span_id"]) for span in statements} == {
+                (A_TRACE, message["span_id"])
+            }
+            assert_beside_the_standard(kept.spans)
+            assert _account_status(engine, ALICES_NUMBER) == "PENDING_ACTIVATION"
 
     def test_the_consumer_measures_how_far_behind_its_topic_it_is(
         self, kafka, session_factory

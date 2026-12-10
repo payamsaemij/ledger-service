@@ -14,13 +14,16 @@ from datetime import UTC, datetime
 import pytest
 
 from app.infrastructure.db.repositories.outbox_event import SqlAlchemyEventOutbox
+from app.infrastructure.logging import span_open
 from tests.support.database import count
+from tests.support.events import A_TRACE_PARENT
 from tests.support.schema import (
     expect_constraint,
     expect_trigger,
     read_row,
     write,
 )
+from tests.support.tracing import Kept
 
 HANDLER = "ledger.account-lifecycle"
 
@@ -160,6 +163,42 @@ class TestTheOutbox:
         (pending,) = SqlAlchemyEventOutbox(session_factory).fetch_unpublished(10)
 
         assert read_row(engine, "SELECT event_id FROM outbox_events", {}) == (pending.event_id,)
+
+    def test_an_event_keeps_the_trace_it_was_recorded_in_and_the_publisher_sees_it(
+        self, uow_factory, session_factory
+    ):
+        """Read before the row's own statement runs: it is the trace of the one
+        that recorded the event, and not a span of the statement."""
+        kept = Kept()
+        with kept.tracing.tracer.start_as_current_span("a request"):
+            inside = span_open()
+            with uow_factory() as uow:
+                uow.events.record("ledger.account.provisioned", uuid.uuid4(), {"n": 1})
+                uow.commit()
+        with uow_factory() as uow:  # outside every span: a pass of the service's own
+            uow.events.record("ledger.account.provisioned", uuid.uuid4(), {"n": 2})
+            uow.commit()
+
+        in_a_trace, outside = SqlAlchemyEventOutbox(session_factory).fetch_unpublished(10)
+
+        assert in_a_trace.trace_parent is not None
+        _, trace_id, span_id, flags = in_a_trace.trace_parent.split("-")
+        # The request's trace and the request's span; and sampled, whatever else the flags say.
+        assert (trace_id, span_id, int(flags, 16) & 1) == (*inside, 1)
+        assert outside.trace_parent is None
+
+    def test_an_event_s_trace_is_written_once_with_it(self, engine):
+        """Part of what the event says: the guard refuses to see it rewritten, as the rest."""
+        write(engine, _INSERT_OUTBOX, _outbox_row())
+
+        assert read_row(engine, "SELECT trace_parent FROM outbox_events", {}) == (None,)
+
+        expect_trigger(
+            engine,
+            "UPDATE outbox_events SET trace_parent = :trace",
+            {"trace": A_TRACE_PARENT},
+            "says what it says",
+        )
 
     def test_a_published_event_is_not_fetched_again_and_is_stamped_once(
         self, uow_factory, session_factory, engine

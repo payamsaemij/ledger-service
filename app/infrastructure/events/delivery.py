@@ -17,6 +17,16 @@ a broker:
 
 A dead letter is committed before its offset. If keeping it fails, the
 offset stays uncommitted and the broker delivers the message again.
+
+Each delivery of a message to its handler is one span, the message's, and
+the handling runs inside it, as does what the policy then keeps and says
+of a failure: the statements made and the lines written are under it. The
+span is in the trace the record's ``traceparent`` names — the trace of the
+request that caused the event, in the service that published it — or in a
+trace of its own where the record carries none. A failure is on the span by
+the class of what raised; what the policy then does with it is as it was.
+The span is open from before the record is read: one that is not even JSON
+is dead-lettered inside it, and never reaches its handler.
 """
 
 import json
@@ -30,6 +40,7 @@ from kafka.structs import TopicPartition
 from app.application.ledger.events.envelope import identify
 from app.application.ledger.events.ports import DeadLetter, DeadLetterRecorder, Failure
 from app.application.ledger.exceptions import UnprocessableEventError, described
+from app.infrastructure.tracing import AMessage, Tracing, handling, trace_parent_in
 
 logger = logging.getLogger(__name__)
 
@@ -98,10 +109,13 @@ class EventDelivery:
         backoff_seconds: float = BACKOFF_SECONDS,
         max_backoff_seconds: float = MAX_BACKOFF_SECONDS,
         pause: Callable[[float], bool],
+        tracing: Tracing | None = None,
     ) -> None:
         self._handler = handler
         self._handler_name = handler_name
         self._dead_letters = dead_letters
+        #: Makes the span of each delivery; opens nothing where none was given.
+        self._tracing = tracing
         self._max_attempts = max_attempts
         self._backoff_seconds = backoff_seconds
         self._max_backoff_seconds = max_backoff_seconds
@@ -112,59 +126,83 @@ class EventDelivery:
     def deliver(self, consumer: Consumer, message: Any) -> Outcome:
         """Handle one message and say how it ended."""
         key = (message.topic, message.partition, message.offset)
-        try:
-            event = json.loads(message.value.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as error:
-            # It will not be JSON however often it is delivered.
-            return self._dead_letter(
-                consumer,
-                message,
-                described(error),
-                failure=Failure.UNPROCESSABLE,
-                attempts=self._attempts.failed_so_far(key) + 1,
-                event=None,
-            )
-        try:
-            self._handler(event)
-        except UnprocessableEventError as error:
-            # The event can never be applied as it is: delivering it again cannot help.
-            return self._dead_letter(
-                consumer,
-                message,
-                described(error),
-                failure=Failure.UNPROCESSABLE,
-                attempts=self._attempts.failed_so_far(key) + 1,
-                event=event,
-            )
-        except Exception as error:  # noqa: BLE001 - a handler's errors are data to this loop
-            attempt = self._attempts.record_failure(key)
-            if attempt >= self._max_attempts:
+        # One span per delivery, in the trace the record came in, opened before
+        # the record is read: one that is not even JSON is dealt with inside
+        # it. It is around the handling and around what the policy then keeps
+        # and says of a failure, so that every line of the delivery carries its
+        # ids — and not around the wait before the next delivery, which is no
+        # one's work.
+        with handling(
+            self._tracing, trace_parent_in(message.headers), message.topic
+        ) as message_span:
+            try:
+                event = json.loads(message.value.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as error:
+                # It will not be JSON however often it is delivered.
+                self._said_by(message_span, error)
                 return self._dead_letter(
                     consumer,
                     message,
                     described(error),
-                    failure=Failure.RETRIES_EXHAUSTED,
-                    attempts=attempt,
+                    failure=Failure.UNPROCESSABLE,
+                    attempts=self._attempts.failed_so_far(key) + 1,
+                    event=None,
+                )
+            try:
+                self._handler(event)
+            except UnprocessableEventError as error:
+                # The event can never be applied as it is: delivering it again cannot help.
+                self._said_by(message_span, error)
+                return self._dead_letter(
+                    consumer,
+                    message,
+                    described(error),
+                    failure=Failure.UNPROCESSABLE,
+                    attempts=self._attempts.failed_so_far(key) + 1,
                     event=event,
                 )
-            wait = min(self._backoff_seconds * 2 ** (attempt - 1), self._max_backoff_seconds)
-            logger.warning(
-                "event handler failed; the message is delivered again",
-                extra=_where(
-                    message,
-                    deliveries=attempt,
-                    max_deliveries=self._max_attempts,
-                    retry_in_ms=round(wait * 1000),
-                ),
-                exc_info=error,
-            )
-            consumer.seek(TopicPartition(message.topic, message.partition), message.offset)
-            if self._pause(wait):
-                return Outcome.STOP
-            return Outcome.RETRY
-        self._attempts.clear(key)
-        consumer.commit()
-        return Outcome.HANDLED
+            except Exception as error:  # noqa: BLE001 - a handler's errors are data to this loop
+                self._said_by(message_span, error)
+                attempt = self._attempts.record_failure(key)
+                if attempt >= self._max_attempts:
+                    return self._dead_letter(
+                        consumer,
+                        message,
+                        described(error),
+                        failure=Failure.RETRIES_EXHAUSTED,
+                        attempts=attempt,
+                        event=event,
+                    )
+                wait = min(self._backoff_seconds * 2 ** (attempt - 1), self._max_backoff_seconds)
+                logger.warning(
+                    "event handler failed; the message is delivered again",
+                    extra=_where(
+                        message,
+                        deliveries=attempt,
+                        max_deliveries=self._max_attempts,
+                        retry_in_ms=round(wait * 1000),
+                    ),
+                    exc_info=error,
+                )
+            else:
+                self._attempts.clear(key)
+                consumer.commit()
+                return Outcome.HANDLED
+        consumer.seek(TopicPartition(message.topic, message.partition), message.offset)
+        if self._pause(wait):
+            return Outcome.STOP
+        return Outcome.RETRY
+
+    @staticmethod
+    def _said_by(message_span: AMessage | None, error: Exception) -> None:
+        """The span says the failure by the class of what raised.
+
+        The policy deals with a handler's failure here, inside the handling,
+        where the span is the current one: nothing passes through
+        ``handling`` that would say it for the delivery.
+        """
+        if message_span is not None:
+            message_span.failed(error)
 
     def _dead_letter(
         self,

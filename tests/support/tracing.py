@@ -1,7 +1,8 @@
 """What the tests of tracing share. The same file is in every service.
 
 Spans kept in memory, a Collector of the test's own, and the rule every span
-of the service is held to.
+of the service is held to. A span is read with what joined it to another
+service's: its parent, and the trace state it came with.
 """
 
 from __future__ import annotations
@@ -13,24 +14,28 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
-from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from app.infrastructure.tracing import (
     ENVIRONMENT,
     ERROR_TYPE,
+    MESSAGING_DESTINATION,
+    MESSAGING_OPERATION,
+    MESSAGING_SYSTEM,
     METHOD,
     NAME,
     NAMESPACE,
     OPERATION,
+    PEER_SERVICE,
     ROUTE,
     SCHEME,
     STATUS_CODE,
     SYSTEM,
     VERSION,
     Tracing,
+    the_provider,
 )
 
 SERVICE = "the-service"
@@ -38,7 +43,20 @@ SERVICE = "the-service"
 #: Every attribute a span of the service may carry: the traces standard's
 #: list, and nothing beside it.
 ON_A_SPAN = frozenset(
-    {METHOD, ROUTE, STATUS_CODE, SCHEME, ERROR_TYPE, SYSTEM, OPERATION, NAMESPACE}
+    {
+        METHOD,
+        ROUTE,
+        STATUS_CODE,
+        SCHEME,
+        ERROR_TYPE,
+        PEER_SERVICE,
+        SYSTEM,
+        OPERATION,
+        NAMESPACE,
+        MESSAGING_SYSTEM,
+        MESSAGING_DESTINATION,
+        MESSAGING_OPERATION,
+    }
 )
 
 #: Every attribute of the resource of the service's spans: whose they are, and
@@ -58,7 +76,7 @@ ON_THE_RESOURCE = frozenset(
 #: A span's kind and its status as they travel on the wire (OTLP's own
 #: trace.proto). The SDK's numbers for the kinds are one less than these, and
 #: what is read in memory is read in these, so that both read alike.
-INTERNAL, SERVER, CLIENT = 1, 2, 3
+INTERNAL, SERVER, CLIENT, PRODUCER, CONSUMER = 1, 2, 3, 4, 5
 UNSET, ERROR = 0, 2
 
 #: What is sent to the Collector, and how.
@@ -72,7 +90,7 @@ class Kept:
     def __init__(self) -> None:
         self.tracing = Tracing(SERVICE, endpoint=None, version="0.1.0-test", environment="test")
         self.exporter = InMemorySpanExporter()
-        self.tracing.provider = TracerProvider(resource=Resource.create({NAME: SERVICE}))
+        self.tracing.provider = the_provider(SERVICE, version="0.1.0-test", environment="test")
         self.tracing.provider.add_span_processor(SimpleSpanProcessor(self.exporter))
         self.tracing.tracer = self.tracing.provider.get_tracer("kept")
 
@@ -101,6 +119,7 @@ def as_read(span: ReadableSpan) -> dict[str, Any]:
         "status": span.status.status_code.value,
         "description": span.status.description or None,
         "events": len(span.events),
+        "trace_state": span.context.trace_state.to_header(),
     }
 
 
@@ -177,6 +196,7 @@ def as_sent(collector: ACollector) -> list[dict[str, Any]]:
                             "status": span.status.code,
                             "description": span.status.message or None,
                             "events": len(span.events),
+                            "trace_state": span.trace_state,
                         }
                     )
     return sent

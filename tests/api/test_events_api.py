@@ -59,7 +59,12 @@ class _Consumer:
 
 def _message(value: bytes, offset: int) -> SimpleNamespace:
     return SimpleNamespace(
-        topic="account.events.v1", partition=0, offset=offset, key=None, value=value
+        topic="account.events.v1",
+        partition=0,
+        offset=offset,
+        key=None,
+        value=value,
+        headers=[],
     )
 
 

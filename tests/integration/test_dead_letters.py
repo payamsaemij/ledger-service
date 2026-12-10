@@ -96,7 +96,12 @@ class FakeConsumer:
 
 def _kafka_message(offset: int, value: bytes) -> SimpleNamespace:
     return SimpleNamespace(
-        topic="account.events.v1", partition=0, offset=offset, key=None, value=value
+        topic="account.events.v1",
+        partition=0,
+        offset=offset,
+        key=None,
+        value=value,
+        headers=[],
     )
 
 

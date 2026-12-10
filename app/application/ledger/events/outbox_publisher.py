@@ -20,6 +20,11 @@ Two rules keep the outbox trustworthy when publishing fails:
   in the outbox with the reason, and is published on a later cycle once an
   operator re-queues it (``requeue_abandoned``) — late, by then, for the
   events written after it.
+
+Each record leaves with the trace its event was recorded in — the row's
+``trace_parent``, in the record's ``traceparent`` header — so that the
+service that consumes it processes the event in the trace of the request
+that caused it. Nothing of the trace is in the envelope.
 """
 
 import logging
@@ -64,7 +69,12 @@ class OutboxPublisher:
         published = 0
         for row in self._outbox.fetch_unpublished(self._batch_limit):
             try:
-                self._broker.publish(self._topic, str(row.aggregate_id), envelope_of(row))
+                self._broker.publish(
+                    self._topic,
+                    str(row.aggregate_id),
+                    envelope_of(row),
+                    trace_parent=row.trace_parent,
+                )
             except EventUnpublishableError as error:
                 # The event itself cannot be published: kept waiting, it would
                 # hold back everything behind it.

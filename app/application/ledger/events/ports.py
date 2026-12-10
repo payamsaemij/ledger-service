@@ -119,6 +119,9 @@ class PendingOutboxEvent:
     payload: Mapping[str, object]
     created_at: datetime
     publish_attempts: int
+    #: The trace the event was recorded in, as W3C writes a ``traceparent``;
+    #: ``None`` where no span was open when it was recorded.
+    trace_parent: str | None = None
 
 
 class EventOutbox(Protocol):
@@ -163,9 +166,21 @@ class EventBroker(Protocol):
     Raises anything else when the broker could not take the event now: the
     publisher counts a failed attempt and the row is retried for as long as
     it takes. The application never crashes because of a broker outage.
+
+    ``trace_parent`` is the trace the event was recorded in: it travels in
+    the record's ``traceparent`` header, and the service that consumes the
+    event processes it in that trace. Where the event kept none, the record
+    carries none.
     """
 
-    def publish(self, topic: str, key: str, envelope: Mapping[str, object]) -> None: ...
+    def publish(
+        self,
+        topic: str,
+        key: str,
+        envelope: Mapping[str, object],
+        *,
+        trace_parent: str | None = None,
+    ) -> None: ...
 
 
 class Failure(str, Enum):

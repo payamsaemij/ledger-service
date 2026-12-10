@@ -7,6 +7,7 @@ the loop keeps running.
 """
 
 import asyncio
+import json
 import logging
 from uuid import UUID, uuid4
 
@@ -15,7 +16,7 @@ import pytest
 from app.application.ledger.events.outbox_publisher import OutboxPublisher
 from app.application.ledger.events.ports import PendingOutboxEvent
 from app.application.ledger.exceptions import EventUnpublishableError
-from tests.support.events import at
+from tests.support.events import A_TRACE_PARENT, at
 
 TOPIC = "ledger.events.v1"
 PROVISIONED = "ledger.account.provisioned"
@@ -69,22 +70,26 @@ class FakeBroker:
 
     def __init__(self) -> None:
         self.sent: list[tuple[str, str, dict]] = []
+        self.contexts: list[str | None] = []  # the trace each record was sent with
         self.away_for: set[int] = set()  # by payload number: it cannot take it now
         self.refuses: set[int] = set()  # by payload number: it will never take it
         self.loses_the_ack_of: set[int] = set()  # it takes it, then the answer is lost
 
-    def publish(self, topic: str, key: str, envelope: dict) -> None:
+    def publish(
+        self, topic: str, key: str, envelope: dict, *, trace_parent: str | None = None
+    ) -> None:
         number = envelope["payload"]["n"]
         if number in self.away_for:
             raise ConnectionError("broker down")
         if number in self.refuses:
             raise EventUnpublishableError("the broker refused the record")
         self.sent.append((topic, key, envelope))
+        self.contexts.append(trace_parent)
         if number in self.loses_the_ack_of:
             raise ConnectionError("broker went away")
 
 
-def _row(number: int) -> PendingOutboxEvent:
+def _row(number: int, *, trace_parent: str | None = None) -> PendingOutboxEvent:
     return PendingOutboxEvent(
         event_id=uuid4(),
         event_type=PROVISIONED,
@@ -92,6 +97,7 @@ def _row(number: int) -> PendingOutboxEvent:
         payload={"n": number},
         created_at=at(1),
         publish_attempts=0,
+        trace_parent=trace_parent,
     )
 
 
@@ -123,6 +129,20 @@ def test_the_waiting_events_go_out_as_envelopes_keyed_by_their_aggregate() -> No
         assert envelope["occurred_at"] == "2026-01-01T12:00:01Z"
         assert (envelope["producer"], envelope["schema_version"]) == ("ledger-service", 1)
     assert outbox.published == [row.event_id for row in rows]  # only once the broker took them
+
+
+def test_each_event_leaves_with_the_trace_it_was_recorded_in_and_nowhere_else() -> None:
+    """In the record's header, never in the envelope: the contract is what it was."""
+    # The second was recorded outside every span.
+    rows = [_row(1, trace_parent=A_TRACE_PARENT), _row(2)]
+    publisher, _, broker = _publisher(*rows)
+
+    publisher.publish_pending()
+
+    assert broker.contexts == [A_TRACE_PARENT, None]
+    for _, _, envelope in broker.sent:
+        assert set(envelope) == ENVELOPE_FIELDS
+        assert A_TRACE_PARENT not in json.dumps(envelope)
 
 
 def test_an_event_the_broker_did_not_take_ends_the_cycle_and_waits_with_what_is_behind_it() -> None:

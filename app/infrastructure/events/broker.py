@@ -16,6 +16,7 @@ from kafka import KafkaProducer
 from kafka.errors import MessageSizeTooLargeError
 
 from app.application.ledger.exceptions import EventUnpublishableError
+from app.infrastructure.tracing import record_headers
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +32,9 @@ class KafkaEventBroker:
 
     The producer is created lazily on the first publish, so a broker that
     is down at start-up cannot break it; after any failed send the producer
-    is discarded and the next publish reconnects.
+    is discarded and the next publish reconnects. The envelope is the
+    record's value; the trace the event was recorded in is one header of
+    the record (``traceparent``) and nothing more.
     """
 
     def __init__(
@@ -46,7 +49,15 @@ class KafkaEventBroker:
         self._bootstrap_timeout_ms = int(bootstrap_timeout_seconds * 1000)
         self._producer: KafkaProducer | None = None
 
-    def publish(self, topic: str, key: str, envelope: Mapping[str, object]) -> None:
+    def publish(
+        self,
+        topic: str,
+        key: str,
+        envelope: Mapping[str, object],
+        *,
+        trace_parent: str | None = None,
+    ) -> None:
+        """Send one record; the trace its event was recorded in is its ``traceparent`` header."""
         try:
             key_bytes = key.encode("utf-8")
             record = json.dumps(dict(envelope)).encode("utf-8")
@@ -54,7 +65,9 @@ class KafkaEventBroker:
             raise EventUnpublishableError(f"the event cannot be serialized: {error}") from error
         producer = self._producer_or_create()
         try:
-            future = producer.send(topic, key=key_bytes, value=record)
+            future = producer.send(
+                topic, key=key_bytes, value=record, headers=record_headers(trace_parent)
+            )
             future.get(timeout=self._send_timeout_seconds)
         except _REFUSED_RECORD as error:
             self.close()

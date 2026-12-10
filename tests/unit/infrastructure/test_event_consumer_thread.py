@@ -3,7 +3,9 @@
 These tests pin what the thread does around the delivery policy: it
 handles what the topic gives in order, retries a failed message before the
 rest of its batch, stops when asked, and reconnects — with backoff — when
-the broker is down. The broker itself is covered by the real-broker test.
+the broker is down. And that each message goes to its handler with the
+context its record carries. The broker itself is covered by the real-broker
+test.
 """
 
 import logging
@@ -14,7 +16,9 @@ from kafka.structs import TopicPartition
 from app.application.ledger.events.ports import Failure
 from app.application.ledger.exceptions import UnprocessableEventError
 from app.infrastructure.events.consumer import EventConsumerThread
-from tests.support.events import DeadLetters
+from app.infrastructure.logging import span_open
+from tests.support.events import A_CALLERS_SPAN, A_TRACE, A_TRACE_PARENT, DeadLetters
+from tests.support.tracing import CONSUMER, Kept
 
 PARTITION = TopicPartition("account.events.v1", 0)
 LOGGER = "app.infrastructure.events.consumer"
@@ -23,7 +27,12 @@ LOGGER = "app.infrastructure.events.consumer"
 def _message(offset: int) -> SimpleNamespace:
     """A message whose payload says its own offset."""
     return SimpleNamespace(
-        topic="account.events.v1", partition=0, offset=offset, key=None, value=b'{"n": %d}' % offset
+        topic="account.events.v1",
+        partition=0,
+        offset=offset,
+        key=None,
+        value=b'{"n": %d}' % offset,
+        headers=[],
     )
 
 
@@ -66,6 +75,7 @@ def _thread(
     max_attempts: int = 6,
     measure_lag=None,
     lag_sample_seconds: float = 30.0,
+    tracing=None,
 ) -> EventConsumerThread:
     """A consumer thread whose broker is the given consumers, one per connection."""
     connections = iter(consumers)
@@ -82,6 +92,7 @@ def _thread(
         lag_sample_seconds=lag_sample_seconds,
         measure_lag=measure_lag,
         connect=connect or (lambda: next(connections)),
+        tracing=tracing,
     )
 
 
@@ -354,3 +365,36 @@ def test_a_thread_stopped_before_it_starts_never_touches_the_broker() -> None:
     thread.run()  # synchronously: nothing should happen at all
 
     assert connections == []
+
+
+def test_each_message_goes_to_its_handler_in_the_trace_its_record_came_in() -> None:
+    """Two records of one batch, each carrying the trace its event was recorded in."""
+    kept, inside, thread = Kept(), [], None
+    another_trace = "00-" + "1" * 32 + "-" + "2" * 16 + "-01"
+
+    def handler(message) -> None:
+        inside.append(span_open())
+        if message["n"] == 2:
+            thread.stop()
+
+    def a_record(offset: int, trace_parent: str) -> SimpleNamespace:
+        record = _message(offset)
+        record.headers = [("traceparent", trace_parent.encode())]
+        return record
+
+    consumer = FakeConsumer([[a_record(1, A_TRACE_PARENT), a_record(2, another_trace)]])
+    thread = _thread(handler, [consumer], tracing=kept.tracing)
+
+    _run(thread)
+
+    first, second = kept.spans  # in the order they ended: each before the next message is handled
+    assert inside == [
+        (first["trace_id"], first["span_id"]),
+        (second["trace_id"], second["span_id"]),
+    ]
+    assert [(span["name"], span["kind"]) for span in (first, second)] == [
+        ("process account.events.v1", CONSUMER)
+    ] * 2
+    assert (first["trace_id"], first["parent_span_id"]) == (A_TRACE, A_CALLERS_SPAN)
+    assert (second["trace_id"], second["parent_span_id"]) == ("1" * 32, "2" * 16)
+    assert consumer.commits == 2
