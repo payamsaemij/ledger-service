@@ -2,8 +2,10 @@
 
 ``SqlAlchemyEventRecorder`` is bound to ONE session — the one its unit of
 work opened — so an event is committed with the change it describes, or
-not at all. ``SqlAlchemyEventOutbox`` belongs to the background publisher
-and runs each of its statements in a transaction of its own."""
+not at all. It keeps with each event the trace it was recorded in, for the
+publisher to send with the record. ``SqlAlchemyEventOutbox`` belongs to the
+background publisher and runs each of its statements in a transaction of
+its own."""
 
 import uuid
 from collections.abc import Mapping
@@ -15,6 +17,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.application.ledger.events.ports import AbandonedOutboxEvent, PendingOutboxEvent
 from app.infrastructure.db.models.outbox_event import OutboxEventModel
+from app.infrastructure.tracing import trace_parent_of_the_span_open
 
 
 class SqlAlchemyEventRecorder:
@@ -25,13 +28,15 @@ class SqlAlchemyEventRecorder:
 
     def record(self, event_type: str, aggregate_id: UUID, payload: Mapping[str, object]) -> None:
         # The id is minted here, once: it becomes the envelope's event_id, so
-        # a publish that is retried can never look like a new event.
+        # a publish that is retried can never look like a new event. The trace
+        # is read before the statement runs, so it is the one the caller is in.
         self._session.execute(
             insert(OutboxEventModel).values(
                 event_id=uuid.uuid4(),
                 event_type=event_type,
                 aggregate_id=aggregate_id,
                 payload=dict(payload),
+                trace_parent=trace_parent_of_the_span_open(),
             )
         )
 
@@ -60,6 +65,7 @@ class SqlAlchemyEventOutbox:
                     aggregate_id=model.aggregate_id,
                     payload=model.payload,
                     created_at=model.created_at,
+                    trace_parent=model.trace_parent,
                     publish_attempts=model.publish_attempts,
                 )
                 for model in models

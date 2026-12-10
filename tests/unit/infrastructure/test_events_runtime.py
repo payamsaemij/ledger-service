@@ -24,6 +24,7 @@ from app.infrastructure.events import (
     runtime,
 )
 from app.infrastructure.events.consumer import LagSample, behind_the_end
+from tests.support.tracing import Kept
 
 PUBLISHER = "ledger-outbox-publisher"
 STARTED = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
@@ -121,6 +122,7 @@ def test_the_runtime_consumes_account_events_in_the_service_own_group(monkeypatc
     assert consumer.kwargs["group_id"] == ACCOUNT_EVENTS_CONSUMER_GROUP
     assert consumer.kwargs["bootstrap_servers"] == "127.0.0.1:29092"
     assert isinstance(consumer.kwargs["handler"].__self__, AccountLifecycleHandler)
+    assert consumer.kwargs["tracing"] is None  # none was given: no span is made of a delivery
 
 
 def test_the_consumer_keeps_what_it_gives_up_on_and_retries_as_the_settings_say(monkeypatch) -> None:
@@ -131,6 +133,19 @@ def test_the_consumer_keeps_what_it_gives_up_on_and_retries_as_the_settings_say(
     assert consumer.kwargs["handler_name"] == AccountLifecycleHandler.handler_name
     assert type(consumer.kwargs["dead_letters"]) is SqlAlchemyDeadLetterStore
     assert (consumer.kwargs["max_attempts"], consumer.kwargs["retry_backoff_seconds"]) == (6, 1.0)
+
+
+def test_the_consumer_is_given_the_application_s_tracing(monkeypatch) -> None:
+    """Each message it delivers is a span of it, in the trace the record came in."""
+    tracing = Kept().tracing
+    _, built = _installed(monkeypatch)
+
+    async def scenario() -> None:
+        await runtime.start_events_runtime(_settings(), object(), tracing=tracing).stop()
+
+    asyncio.run(scenario())
+
+    assert built["consumer"].kwargs["tracing"] is tracing
 
 
 def test_it_publishes_the_outbox_on_the_ledger_topic_through_the_broker(monkeypatch) -> None:

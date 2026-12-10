@@ -27,6 +27,7 @@ from app.infrastructure.tracing import (
     SCHEME,
     STATUS_CODE,
     Tracing,
+    callers_span,
 )
 
 _REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9@._-]{8,128}$")
@@ -202,6 +203,12 @@ class RequestTracingMiddleware:
     the route the service declares, as its line is, and one that matched no
     route is ``unmatched``. A probe and a scrape are not traced at all.
 
+    Where the request comes with a ``traceparent`` — the one header of it that
+    is read — the span is the child of the call that caused it, and its trace is
+    the caller's. Where it comes with none, or with one not as W3C writes it, the
+    span is the root of a trace of the service's own. A caller may join a request
+    to its trace; it may not say whether the request's span is made.
+
     An exception puts its type on the span and never its message. A failure —
     an exception, or an answer of ``500`` or more — is a span in error.
 
@@ -229,6 +236,7 @@ class RequestTracingMiddleware:
         method = method_of(scope)
         span = tracer.start_span(
             method,
+            context=callers_span(scope.get("headers", ())),
             kind=trace.SpanKind.SERVER,
             attributes={METHOD: method, SCHEME: scope.get("scheme", "http")},
             record_exception=False,

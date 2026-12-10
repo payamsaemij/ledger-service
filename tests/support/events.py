@@ -19,6 +19,13 @@ ACCOUNT_SERVICE = "account-service"
 ACCOUNT_OPENED = "account.opened"
 ACCOUNT_STATUS_CHANGED = "account.status.changed"
 
+#: A context as W3C Trace Context writes it — the ``traceparent`` that a call
+#: or a record carries when the one that sent it had a span open. The trace's
+#: id and the sender's span, as the tests read them of it.
+A_TRACE_PARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+A_TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
+A_CALLERS_SPAN = "00f067aa0ba902b7"
+
 #: An 18-digit number in Account Service's format (``90`` + type + serial + check digit).
 ALICES_NUMBER = "901019700101123456"
 CAROLS_NUMBER = "903019700101123459"

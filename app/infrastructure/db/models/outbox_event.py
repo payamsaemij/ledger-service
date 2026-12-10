@@ -9,6 +9,12 @@ every row of one transaction carries the same ``created_at``.
 publisher set it aside instead of retrying it forever, and it is not
 fetched again until it is re-queued. ``last_error`` says why the last
 publish failed.
+
+``trace_parent`` is the trace the event was recorded in, as W3C Trace
+Context writes a ``traceparent``: kept with the event, so that it travels
+with the record and the service that consumes the event processes it in
+the trace of the request that caused it. It is written once, with the
+event, and is ``NULL`` where no span was open when the event was recorded.
 """
 
 import uuid
@@ -62,6 +68,9 @@ class OutboxEventModel(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+    #: The trace the event was recorded in, as W3C writes a ``traceparent``:
+    #: written once with the event; ``None`` where no span was open.
+    trace_parent: Mapped[str | None] = mapped_column(String(55))
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     publish_attempts: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     #: Why the last publish failed; written with every failed attempt.

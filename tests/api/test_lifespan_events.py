@@ -144,24 +144,28 @@ class TestWhatAStartLeavesBehind:
 
 def test_the_event_workers_start_with_the_app_and_stop_before_its_engine(monkeypatch) -> None:
     timeline, started = [], []
-    monkeypatch.setattr(
-        "app.main.start_events_runtime",
-        lambda settings, session_factory: started.append((settings, session_factory))
-        or FakeRuntime(timeline),
-    )
+
+    def record(settings, session_factory, *, tracing):
+        started.append((settings, session_factory, tracing))
+        return FakeRuntime(timeline)
+
+    monkeypatch.setattr("app.main.start_events_runtime", record)
     _engine_that_reports_its_disposal(monkeypatch, timeline)
     settings = SUITE_SETTINGS.model_copy(
         update={"events_enabled": True, "reservation_sweep_enabled": False}
     )
+    application = create_app(settings)
 
-    with TestClient(create_app(settings)) as client:
+    with TestClient(application) as client:
         assert client.get("/health/live").status_code == 200
         assert len(started) == 1
 
     # The workers open units of work: both are down before the engine goes.
     assert timeline == ["events stopped", "engine disposed"]
-    started_settings, started_session_factory = started[0]
+    started_settings, started_session_factory, started_tracing = started[0]
     assert started_settings is settings
+    # Each message the consumer delivers is a span of the application's tracing.
+    assert started_tracing is application.state.tracing
 
 
 def test_the_consumer_lag_reaches_the_metrics(monkeypatch) -> None:
@@ -174,7 +178,7 @@ def test_the_consumer_lag_reaches_the_metrics(monkeypatch) -> None:
 
     monkeypatch.setattr(
         "app.main.start_events_runtime",
-        lambda settings, session_factory: MeasuringRuntime([]),
+        lambda settings, session_factory, *, tracing: MeasuringRuntime([]),
     )
     settings = SUITE_SETTINGS.model_copy(
         update={

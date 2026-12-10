@@ -498,6 +498,11 @@ effect twice.
 Every event is one transaction: its effect, its inbox row and whatever the
 ledger announces are committed together or not at all.
 
+Each delivery of an event to its handler is one span, and the handling runs
+inside it. The span is in the trace the record's `traceparent` header names
+— in Account Service, the trace of the request that caused the event — or
+in a trace of its own where the record carries none.
+
 A status event can arrive before the account's opening — the outbox
 publisher retries a failed row later, so order is not guaranteed — and it
 carries no number to file an account under. Such an event waits in
@@ -534,6 +539,12 @@ Each event is written to the outbox in the same transaction as the change
 it describes and published afterwards. Its `event_id` is minted when the
 row is written, so a publish that is retried is the same event to every
 consumer. Every event leaves in version 1 of its contract.
+
+The row also keeps the trace the event was recorded in (`trace_parent`,
+written once with the event), and the record leaves with it in its
+`traceparent` header: the service that consumes the event processes it in
+the trace of the request that caused it. The envelope is as the contract
+says, and an event recorded outside every request keeps no trace.
 
 | event_type | Written when | Payload |
 |---|---|---|
@@ -967,7 +978,7 @@ observability stack, over OTLP/HTTP. Until then no span is made, and the
 service spends nothing on one. The conventions are the platform's traces
 standard: `banking-observability/docs/standards/traces.md`.
 
-Two spans are made, both by the service itself:
+Three spans are made, all by the service itself:
 
 - **One for each request**, open around the whole of its handling: the
   request's line is written inside it, so the line carries the trace's id
@@ -975,29 +986,45 @@ Two spans are made, both by the service itself:
   **method and route as the service declares it** (`GET
   /api/v1/accounts/{account_reference}/balance`) and carries its status.
   The health probes and the scrapes of the metrics are not traced.
-- **One for each database statement** made inside a request, named by its
-  verb (`SELECT`, `INSERT`, `UPDATE`, `DELETE`), under the request's span.
+- **One for each database statement** made inside a span that is open,
+  named by its verb (`SELECT`, `INSERT`, `UPDATE`, `DELETE`), under that
+  span.
+- **One for each message** the consumer delivers, open around the handling
+  of that message and named `process account.events.v1`.
+
+A context travels in `traceparent` alone, as W3C Trace Context writes it.
+A request that comes with one is answered in the caller's trace: its span
+is the child of the call that caused it. (The ledger calls no other
+service over HTTP.) An event the ledger records keeps the trace it was
+recorded in, and its record leaves with it; the consumer reads the header
+of what it delivers. A request or a record that comes with none is in a
+trace of the ledger's own. `tracestate` is neither read nor written, and
+whatever a caller's header says of sampling, every span is recorded.
 
 Never on a span: the path of a request as it was sent (no account number,
 no operation id), its query, a header or a body; the text of a statement and
-what it was given; the message of an exception. A failed statement and a
-failed request are spans in error, named by the **type** of what raised.
+what it was given; the message of an exception. A failed statement, a failed
+request and a failed message are spans in error, named by the **type** of
+what raised.
 
 Every span says whose it is — `service.name` is `ledger-service`, the name
 it has in Compose, in Prometheus and in its log — and the version of the code.
 Spans are sent in batches, every five seconds and at shutdown; a shutdown
 waits for no more than two seconds for a Collector that is away.
 
-A statement made outside a request — by the sweep, the reconciliation, the
-outbox — has no span: it would be a trace of its own, named by a verb alone.
-The context of a request is not yet carried from a caller to the ledger nor
-into a Kafka message: that is the next issue of the platform.
+A statement made outside every span — by the sweep, the reconciliation, the
+outbox publisher — has no span: it would be a trace of its own, named by a
+verb alone. A message whose record carried no context is handled in a trace
+of its own, as a request that came with none is: the message's span is the
+root, and the statements of its handling are under it.
 
-`app/infrastructure/tracing.py` holds the provider and the statement's span;
-`RequestTracingMiddleware` in `app/presentation/middleware.py` holds the
-request's; `tests/unit/test_tracing.py` and `tests/api/test_tracing_api.py`
-hold the service to the standard, reading what a Collector of the test's own
-was sent.
+`app/infrastructure/tracing.py` holds the provider, the statement's span
+and what travels in a `traceparent`; `RequestTracingMiddleware` in
+`app/presentation/middleware.py` holds the request's; the consumer's
+delivery (`app/infrastructure/events/delivery.py`) opens the message's;
+`tests/unit/test_tracing.py` and `tests/api/test_tracing_api.py` hold the
+service to the standard, reading what a Collector of the test's own was
+sent.
 
 ## Tests
 

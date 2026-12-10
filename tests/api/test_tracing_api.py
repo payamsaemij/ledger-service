@@ -30,6 +30,7 @@ from app.infrastructure.tracing import (
 from app.main import SERVICE_NAME, create_app
 from tests.api.conftest import SUITE_SETTINGS
 from tests.support.api import ACCOUNTS, AUTH
+from tests.support.events import A_CALLERS_SPAN, A_TRACE, A_TRACE_PARENT
 from tests.support.ledger import ALICE
 from tests.support.logging import assert_all_beside_the_standard, hearing, lines_of
 from tests.support.tracing import (
@@ -140,6 +141,48 @@ def test_a_request_is_sent_as_one_span_with_its_statements_under_it_and_nothing_
         unmatched["trace_id"],
         unmatched["span_id"],
     )
+
+
+def test_a_request_that_comes_in_a_caller_s_trace_is_answered_in_it(
+    scratch_database, uow_factory, heard
+) -> None:
+    """The one header of a request that is read: the request's span is the caller's call's child,
+    its statements are under it in the same trace, and its line names that trace."""
+    open_world(uow_factory)
+    with (
+        a_collector() as collector,
+        TestClient(create_app(_settings(collector.url))) as client,
+    ):
+        balance = client.get(
+            f"{ACCOUNTS}/{ALICE}/balance", headers={**AUTH, "traceparent": A_TRACE_PARENT}
+        )
+
+    assert balance.status_code == 200
+    sent = as_sent(collector)
+    request = the_span(sent, f"GET {BALANCE}")
+    assert (request["kind"], request["trace_id"], request["parent_span_id"]) == (
+        SERVER,
+        A_TRACE,
+        A_CALLERS_SPAN,
+    )
+    assert request["attributes"] == {
+        METHOD: "GET",
+        SCHEME: "http",
+        ROUTE: BALANCE,
+        STATUS_CODE: 200,
+    }
+    statements = [span for span in sent if span["kind"] == CLIENT]
+    assert statements
+    for statement in statements:
+        assert (statement["trace_id"], statement["parent_span_id"]) == (
+            A_TRACE,
+            request["span_id"],
+        )
+    assert {span["trace_id"] for span in sent} == {A_TRACE}
+    assert_beside_the_standard(sent)
+    lines = assert_all_beside_the_standard(heard.getvalue(), SERVICE_NAME)
+    (line,) = [line for line in lines_of(lines, "request answered") if line["route"] == BALANCE]
+    assert (line[TRACE_ID], line[SPAN_ID]) == (A_TRACE, request["span_id"])
 
 
 def test_where_no_endpoint_is_configured_nothing_is_sent_and_no_line_carries_the_ids(

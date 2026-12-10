@@ -3,11 +3,16 @@
 The policy behind the consumer thread, driven with a fake consumer and a
 fake store: what is committed and when, how long a failing message waits
 for its next delivery, and what is kept of a message the ledger gives up
-on. PostgreSQL and the broker are covered by the integration suites.
+on. And the span each delivery is: in the trace the record came in, in
+error where the handling failed, around all that is said and kept of it, and
+changing nothing of the policy. PostgreSQL and the broker are covered by the
+integration suites.
 """
 
 import json
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -16,7 +21,15 @@ import pytest
 from app.application.ledger.events.ports import DeadLetter, Failure
 from app.application.ledger.exceptions import ConflictingAccountEventError, UnprocessableEventError
 from app.infrastructure.events.delivery import EventDelivery, Outcome
-from tests.support.events import DeadLetters
+from app.infrastructure.logging import span_open
+from app.infrastructure.tracing import (
+    ERROR_TYPE,
+    MESSAGING_DESTINATION,
+    MESSAGING_OPERATION,
+    MESSAGING_SYSTEM,
+)
+from tests.support.events import A_CALLERS_SPAN, A_TRACE, A_TRACE_PARENT, DeadLetters
+from tests.support.tracing import CONSUMER, ERROR, Kept, assert_beside_the_standard
 
 HANDLER = "ledger.account-lifecycle"
 MAX_ATTEMPTS = 6
@@ -43,10 +56,26 @@ def _failing(error: Exception):
     return handler
 
 
-def _message(offset: int, value: bytes = b'{"n": 1}', key: bytes | None = None) -> SimpleNamespace:
+def _message(
+    offset: int,
+    value: bytes = b'{"n": 1}',
+    key: bytes | None = None,
+    headers: list[tuple[str, bytes]] | None = None,
+) -> SimpleNamespace:
+    """A record as the Kafka client gives one: with no header unless said."""
     return SimpleNamespace(
-        topic="account.events.v1", partition=0, offset=offset, key=key, value=value
+        topic="account.events.v1",
+        partition=0,
+        offset=offset,
+        key=key,
+        value=value,
+        headers=[] if headers is None else headers,
     )
+
+
+def _in_a_trace(offset: int) -> SimpleNamespace:
+    """A record that carries the trace its event was recorded in."""
+    return _message(offset, headers=[("traceparent", A_TRACE_PARENT.encode())])
 
 
 def _delivery(
@@ -57,6 +86,7 @@ def _delivery(
     dead_letters=None,
     max_attempts: int = MAX_ATTEMPTS,
     backoff_seconds: float = 1.0,
+    tracing=None,
 ) -> EventDelivery:
     def pause(seconds: float) -> bool:
         pauses.append(seconds)
@@ -69,6 +99,7 @@ def _delivery(
         max_attempts=max_attempts,
         backoff_seconds=backoff_seconds,
         pause=pause,
+        tracing=tracing,
     )
 
 
@@ -244,6 +275,48 @@ def test_a_message_that_is_not_even_json_is_dead_lettered_at_once(value: bytes) 
     assert kept.reason.startswith(("JSONDecodeError:", "UnicodeDecodeError:"))
 
 
+@pytest.mark.parametrize(
+    "value",
+    [b"not json", b"", b"{", b'{"event_id": }', b"\xff\xfe not utf-8"],
+    ids=["not json", "empty", "a lone brace", "a broken field", "not utf-8"],
+)
+def test_a_message_that_is_not_even_json_is_dealt_with_inside_a_span_that_says_why(
+    value: bytes,
+) -> None:
+    """The span is open from before the record is read: the dead letter of such a
+    message is kept inside it, and names the trace the record came in."""
+    kept = Kept()
+    kept_at = []
+
+    class NotingLetters(DeadLetters):
+        def record(self, dead_letter: DeadLetter) -> bool:
+            kept_at.append(span_open())
+            return super().record(dead_letter)
+
+    letters = NotingLetters()
+    delivery = _delivery(
+        _failing(AssertionError("never called")), [], dead_letters=letters, tracing=kept.tracing
+    )
+
+    outcome = delivery.deliver(
+        FakeConsumer(), _message(3, value, headers=[("traceparent", A_TRACE_PARENT.encode())])
+    )
+
+    (message,) = kept.spans
+    assert outcome is Outcome.DEAD_LETTERED
+    assert (message["name"], message["trace_id"], message["parent_span_id"]) == (
+        "process account.events.v1",
+        A_TRACE,
+        A_CALLERS_SPAN,
+    )
+    assert (message["status"], message["attributes"][ERROR_TYPE]) == (
+        ERROR,
+        letters.kept[0].reason.split(":", 1)[0],
+    )
+    assert kept_at == [(A_TRACE, message["span_id"])]
+    assert_beside_the_standard(kept.spans)
+
+
 def test_what_a_kept_message_says_it_is_believed_only_as_far_as_its_shape_goes() -> None:
     dead_letters, consumer = DeadLetters(), FakeConsumer()
     claimed = {"event_id": "not a uuid", "event_type": "a" * 100, "schema_version": "2"}
@@ -333,3 +406,182 @@ def test_a_handled_message_starts_with_a_clean_slate_if_it_ever_comes_back() -> 
     assert delivery.deliver(consumer, _message(5)) is Outcome.DEAD_LETTERED
 
     assert len(attempts) == 4
+
+
+# --- the span of a delivery ---
+
+
+@contextmanager
+def said_in() -> Iterator[list]:
+    """What span was open each time the delivery wrote one of its own lines."""
+    open_when_said: list = []
+
+    class Where(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            open_when_said.append(span_open())
+            return True
+
+    the_logger, where = logging.getLogger("app.infrastructure.events.delivery"), Where()
+    the_logger.addFilter(where)
+    try:
+        yield open_when_said
+    finally:
+        the_logger.removeFilter(where)
+
+
+def test_a_message_is_handled_in_the_trace_its_record_came_in() -> None:
+    kept, inside, consumer = Kept(), [], FakeConsumer()
+    delivery = _delivery(lambda event: inside.append(span_open()), [], tracing=kept.tracing)
+
+    outcome = delivery.deliver(consumer, _in_a_trace(7))
+
+    (message,) = kept.spans
+    assert outcome is Outcome.HANDLED
+    assert (message["name"], message["kind"]) == ("process account.events.v1", CONSUMER)
+    assert (message["trace_id"], message["parent_span_id"]) == (A_TRACE, A_CALLERS_SPAN)
+    assert message["attributes"] == {
+        MESSAGING_SYSTEM: "kafka",
+        MESSAGING_DESTINATION: "account.events.v1",
+        MESSAGING_OPERATION: "process",
+    }
+    # The handling ran inside it: a line or a statement of the handling carries its ids.
+    assert inside == [(message["trace_id"], message["span_id"])]
+    assert span_open() is None
+    # Which message it was — its offset, its key, what it said — is on no span.
+    assert "7" not in str(message["attributes"])
+    assert (consumer.commits, consumer.sought) == (1, [])
+    assert_beside_the_standard(kept.spans)
+
+
+def test_a_handler_that_fails_leaves_the_message_s_span_in_error_and_the_policy_as_it_was() -> None:
+    kept, consumer, pauses = Kept(), FakeConsumer(), []
+    delivery = _delivery(
+        _failing(ConnectionError("database connection lost")), pauses, tracing=kept.tracing
+    )
+
+    outcome = delivery.deliver(consumer, _in_a_trace(7))
+
+    (message,) = kept.spans
+    assert outcome is Outcome.RETRY
+    assert (consumer.commits, consumer.sought, pauses) == (0, [7], [1.0])
+    assert message["attributes"][ERROR_TYPE] == "ConnectionError"
+    assert (message["status"], message["description"], message["events"]) == (ERROR, None, 0)
+    assert span_open() is None
+
+
+def test_each_delivery_of_a_message_is_a_span_of_its_own_under_the_one_trace() -> None:
+    """The first delivery failed and was seeked back; the second took. Both are read
+    under the request that caused the event."""
+    kept, consumer, dead_letters = Kept(), FakeConsumer(), DeadLetters()
+    delivery = _delivery(
+        _failing(RuntimeError("down")),
+        [],
+        dead_letters=dead_letters,
+        max_attempts=2,
+        tracing=kept.tracing,
+    )
+    record = _in_a_trace(7)
+
+    (first_delivery, second_delivery) = (
+        delivery.deliver(consumer, record),
+        delivery.deliver(consumer, record),
+    )
+
+    first, second = kept.spans  # in the order they ended
+    assert (first_delivery, second_delivery) == (Outcome.RETRY, Outcome.DEAD_LETTERED)
+    # Given up on the second: kept, and moved past.
+    assert (len(dead_letters.kept), consumer.commits) == (1, 1)
+    assert [span["name"] for span in (first, second)] == ["process account.events.v1"] * 2
+    assert [(span["trace_id"], span["parent_span_id"]) for span in (first, second)] == [
+        (A_TRACE, A_CALLERS_SPAN)
+    ] * 2
+    assert first["span_id"] != second["span_id"]
+    assert [span["status"] for span in (first, second)] == [ERROR, ERROR]
+
+
+def test_a_message_given_up_on_keeps_its_dead_letter_as_before_and_its_span_in_the_trace() -> None:
+    """What is kept of a dead letter is kept as before: the span changes nothing of it."""
+    kept, dead_letters, consumer = Kept(), DeadLetters(), FakeConsumer()
+    delivery = _delivery(
+        _failing(UnprocessableEventError("no")), [], dead_letters=dead_letters, tracing=kept.tracing
+    )
+
+    outcome = delivery.deliver(consumer, _in_a_trace(7))
+
+    (kept_message,) = dead_letters.kept
+    (message,) = kept.spans
+    assert outcome is Outcome.DEAD_LETTERED
+    assert (kept_message.offset, kept_message.failure, kept_message.reason) == (
+        7,
+        Failure.UNPROCESSABLE,
+        "UnprocessableEventError: no",
+    )
+    assert (message["trace_id"], message["attributes"][ERROR_TYPE]) == (
+        A_TRACE,
+        "UnprocessableEventError",
+    )
+
+
+def test_what_the_policy_says_of_a_failed_delivery_is_written_inside_the_message_s_span() -> None:
+    """The line that says a message failed carries the trace it came in. The
+    wait before the next delivery is no one's work: the span is closed first."""
+    kept, sought_at = Kept(), []
+
+    class NotingConsumer(FakeConsumer):
+        def seek(self, partition, offset: int) -> None:
+            sought_at.append(span_open())
+            super().seek(partition, offset)
+
+    with said_in() as open_when_said:
+        outcome = _delivery(_failing(RuntimeError("down")), [], tracing=kept.tracing).deliver(
+            NotingConsumer(), _in_a_trace(7)
+        )
+
+    (message,) = kept.spans
+    assert outcome is Outcome.RETRY
+    assert open_when_said == [(message["trace_id"], message["span_id"])]
+    assert sought_at == [None]
+
+
+def test_what_the_policy_keeps_of_a_given_up_message_is_kept_inside_its_span() -> None:
+    """The dead letter is written under the message's span, and its line carries the trace."""
+    kept = Kept()
+    kept_at = []
+
+    class NotingLetters(DeadLetters):
+        def record(self, dead_letter: DeadLetter) -> bool:
+            kept_at.append(span_open())
+            return super().record(dead_letter)
+
+    with said_in() as open_when_said:
+        outcome = _delivery(
+            _failing(UnprocessableEventError("no")),
+            [],
+            dead_letters=NotingLetters(),
+            tracing=kept.tracing,
+        ).deliver(FakeConsumer(), _in_a_trace(7))
+
+    (message,) = kept.spans
+    assert outcome is Outcome.DEAD_LETTERED
+    assert kept_at == open_when_said == [(message["trace_id"], message["span_id"])]
+
+
+@pytest.mark.parametrize("headers", [[], None, [("traceparent", b"junk")], [("x-kafka", b"y")]])
+def test_a_record_that_came_with_no_context_is_handled_in_a_trace_of_its_own(headers) -> None:
+    kept, consumer = Kept(), FakeConsumer()
+    delivery = _delivery(lambda event: None, [], tracing=kept.tracing)
+
+    outcome = delivery.deliver(consumer, _message(7, headers=headers))
+
+    (message,) = kept.spans
+    assert outcome is Outcome.HANDLED
+    assert (message["name"], message["parent_span_id"]) == ("process account.events.v1", "")
+
+
+def test_where_no_tracing_is_given_the_handling_runs_with_nothing_open() -> None:
+    inside, consumer = [], FakeConsumer()
+    delivery = _delivery(lambda event: inside.append(span_open()), [])
+
+    assert delivery.deliver(consumer, _in_a_trace(7)) is Outcome.HANDLED
+
+    assert inside == [None]

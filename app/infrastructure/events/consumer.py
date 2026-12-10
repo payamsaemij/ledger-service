@@ -34,6 +34,7 @@ from app.infrastructure.events.delivery import (
     EventDelivery,
     Outcome,
 )
+from app.infrastructure.tracing import Tracing
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +107,7 @@ class EventConsumerThread(threading.Thread):
         lag_sample_seconds: float = LAG_SAMPLE_SECONDS,
         measure_lag: Callable[[Consumer], int | None] | None = None,
         connect: Callable[[], Consumer] | None = None,
+        tracing: Tracing | None = None,
     ) -> None:
         super().__init__(name=f"events-consumer-{group_id}", daemon=True)
         self._bootstrap_servers = bootstrap_servers
@@ -129,6 +131,7 @@ class EventConsumerThread(threading.Thread):
             backoff_seconds=retry_backoff_seconds,
             max_backoff_seconds=retry_max_backoff_seconds,
             pause=self._stop_event.wait,
+            tracing=tracing,
         )
         self._connect = connect or self._kafka_consumer
 

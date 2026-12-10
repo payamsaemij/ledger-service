@@ -99,7 +99,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     events: EventsRuntime | None = None
     if settings.events_enabled:
         application.state.events = events = start_events_runtime(
-            settings, application.state.session_factory
+            settings, application.state.session_factory, tracing=application.state.tracing
         )
 
     # Reconciliation compares the ledger's records with each other and keeps
