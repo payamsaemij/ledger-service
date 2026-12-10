@@ -17,6 +17,10 @@ STANDARD_METRICS: dict[str, frozenset[str]] = {
     "db_statement_duration_seconds": frozenset({"kind"}),
     "db_errors": frozenset(),
     "db_pool_connections": frozenset({"state"}),
+    "kafka_producer_messages": frozenset({"topic", "outcome"}),
+    "kafka_producer_send_duration_seconds": frozenset({"topic", "outcome"}),
+    "kafka_consumer_deliveries": frozenset({"topic", "outcome"}),
+    "kafka_consumer_processing_duration_seconds": frozenset({"topic", "outcome"}),
     "python_gc_objects_collected": frozenset({"generation"}),
     "python_gc_objects_uncollectable": frozenset({"generation"}),
     "python_gc_collections": frozenset({"generation"}),
@@ -31,7 +35,22 @@ STANDARD_METRICS: dict[str, frozenset[str]] = {
 }
 
 #: The histograms, whose buckets carry the ``le`` the format gives them.
-_HISTOGRAMS = frozenset({"http_request_duration_seconds", "db_statement_duration_seconds"})
+_HISTOGRAMS = frozenset(
+    {
+        "http_request_duration_seconds",
+        "db_statement_duration_seconds",
+        "kafka_producer_send_duration_seconds",
+        "kafka_consumer_processing_duration_seconds",
+    }
+)
+
+#: The Kafka metrics, by the side that exposes them. A service that sends
+#: nothing to Kafka has no series of the producer's, and one that reads
+#: nothing from it none of the consumer's: it gives those to the rule.
+PRODUCER_METRICS = frozenset({"kafka_producer_messages", "kafka_producer_send_duration_seconds"})
+CONSUMER_METRICS = frozenset(
+    {"kafka_consumer_deliveries", "kafka_consumer_processing_duration_seconds"}
+)
 
 _SUFFIXES = ("_bucket", "_count", "_total")
 #: What a histogram adds to its readings and what a counter adds to its value:
@@ -74,7 +93,9 @@ def sample(body: str, family: str, **labels: str) -> float | None:
 
 
 def assert_beside_the_standard(
-    body: str, application: Mapping[str, frozenset[str]] | None = None
+    body: str,
+    application: Mapping[str, frozenset[str]] | None = None,
+    without: frozenset[str] = frozenset(),
 ) -> None:
     """Every metric of the standard is in the answer, and none has a label beyond its own.
 
@@ -82,8 +103,16 @@ def assert_beside_the_standard(
     it count of its own work, each metric with the labels it may carry, as the
     service's ``tests/support/application_metrics.py`` lists them. Those are
     held to the same two rules; nothing else may be in the answer.
+
+    ``without`` is the Kafka metrics of a side the service does not have —
+    ``PRODUCER_METRICS``, ``CONSUMER_METRICS``, or both — which it has no
+    series of. Nothing else may be left out.
     """
+    beyond = without - (PRODUCER_METRICS | CONSUMER_METRICS)
+    assert not beyond, f"not a Kafka metric to leave out: {sorted(beyond)}"
     expected = {**STANDARD_METRICS, **(application or {})}
+    for name in without:
+        expected.pop(name, None)
     found: dict[str, set[str]] = {}
     for family, labels, _ in samples(body):
         assert family in expected, f"{family} is not a metric of the standard"

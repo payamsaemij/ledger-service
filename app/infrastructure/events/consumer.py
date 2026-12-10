@@ -5,8 +5,9 @@ gives to ``EventDelivery`` one message at a time, and reconnects with
 exponential backoff whenever the broker fails. A broker outage therefore
 never crashes the process; it only delays the events. What the delivery
 does with a message — handle it, retry it, dead-letter it — is
-``delivery``'s business. ``connect`` builds the consumer, and tests inject
-one that returns a fake.
+``delivery``'s business, and so is telling the instrumentation how each
+delivery ended and how long its handling took. ``connect`` builds the
+consumer, and tests inject one that returns a fake.
 
 The thread also measures its own lag — how many messages the topic holds
 that its group has not committed past — after a poll, every
@@ -34,6 +35,7 @@ from app.infrastructure.events.delivery import (
     EventDelivery,
     Outcome,
 )
+from app.infrastructure.instrumentation import Instrumentation
 from app.infrastructure.tracing import Tracing
 
 logger = logging.getLogger(__name__)
@@ -108,6 +110,7 @@ class EventConsumerThread(threading.Thread):
         measure_lag: Callable[[Consumer], int | None] | None = None,
         connect: Callable[[], Consumer] | None = None,
         tracing: Tracing | None = None,
+        instrumentation: Instrumentation | None = None,
     ) -> None:
         super().__init__(name=f"events-consumer-{group_id}", daemon=True)
         self._bootstrap_servers = bootstrap_servers
@@ -132,6 +135,7 @@ class EventConsumerThread(threading.Thread):
             max_backoff_seconds=retry_max_backoff_seconds,
             pause=self._stop_event.wait,
             tracing=tracing,
+            instrumentation=instrumentation,
         )
         self._connect = connect or self._kafka_consumer
 

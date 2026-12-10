@@ -16,19 +16,34 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.infrastructure import instrumentation as instrumentation_module
 from app.infrastructure.instrumentation import (
+    DROPPED,
+    FAILED,
+    HANDLED,
     OTHER,
+    RETRIED,
+    SENT,
     UNMATCHED,
     Instrumentation,
     kind_of,
     method_of,
     route_of,
     status_class,
+    topic_of,
 )
 from app.presentation.api.v1.instrumentation import router as metrics_router
 from app.presentation.middleware import RequestMetricsMiddleware
-from tests.support.metrics import assert_beside_the_standard, sample, samples
+from tests.support.metrics import (
+    CONSUMER_METRICS,
+    PRODUCER_METRICS,
+    assert_beside_the_standard,
+    sample,
+    samples,
+)
 
 THING = "/api/v1/things/{thing_id}"
+#: Two of the platform's topics, for an application that sends to Kafka and reads from it.
+PRODUCED = "ledger.events.v1"
+CONSUMED = "account.events.v1"
 
 
 def _of(route: str) -> dict[str, str]:
@@ -37,7 +52,7 @@ def _of(route: str) -> dict[str, str]:
 
 def an_application() -> tuple[FastAPI, Instrumentation]:
     """A small application with the service's instrumentation on it, and a database it watches."""
-    instrumentation = Instrumentation()
+    instrumentation = Instrumentation(producing=(PRODUCED,), consuming=(CONSUMED,))
     application = FastAPI()
     application.state.instrumentation = instrumentation
     application.add_middleware(RequestMetricsMiddleware, instrumentation=instrumentation)
@@ -123,10 +138,14 @@ def test_the_duration_is_a_histogram(client):
 # --- the whole answer ---
 
 
-def _refused(body: str, application: dict[str, frozenset[str]] | None = None) -> str:
+def _refused(
+    body: str,
+    application: dict[str, frozenset[str]] | None = None,
+    without: frozenset[str] = frozenset(),
+) -> str:
     """What the rule says of an answer it refuses."""
     with pytest.raises(AssertionError) as refused:
-        assert_beside_the_standard(body, application)
+        assert_beside_the_standard(body, application, without)
     return str(refused.value)
 
 
@@ -154,6 +173,21 @@ def test_the_rule_lets_through_what_is_declared_and_refuses_the_rest(client):
     assert "carries ['account']" in _refused(labelled, own)
     assert "carries ['customer']" in _refused(stray)
 
+    # The Kafka metrics of a side the service does not have: left out by name, and by that name alone.
+    no_kafka = "".join(
+        line
+        for line in whole.splitlines(True)
+        if not line.startswith(("kafka_producer", "kafka_consumer"))
+    )
+    assert_beside_the_standard(no_kafka, without=PRODUCER_METRICS | CONSUMER_METRICS)
+    assert f"not exposed: {sorted(PRODUCER_METRICS | CONSUMER_METRICS)}" in _refused(no_kafka)
+    assert f"not exposed: {sorted(CONSUMER_METRICS)}" in _refused(
+        no_kafka, without=PRODUCER_METRICS
+    )
+    assert "not a Kafka metric to leave out: ['db_errors']" in _refused(
+        without, without=frozenset({"db_errors"})
+    )
+
 
 def test_what_the_endpoint_answers(client):
     client.get("/api/v1/things/1")
@@ -168,6 +202,9 @@ def test_what_the_endpoint_answers(client):
     assert answer.headers["content-type"] == CONTENT_TYPE_LATEST
     assert_beside_the_standard(answer.text)
     assert sample(answer.text, "db_errors") == 1
+    # Nothing was sent to Kafka nor read from it: every series of its topics is there, at zero.
+    assert sample(answer.text, "kafka_producer_messages", topic=PRODUCED, outcome=FAILED) == 0
+    assert sample(answer.text, "kafka_consumer_deliveries", topic=CONSUMED, outcome=DROPPED) == 0
 
 
 def test_a_quiet_database_still_shows_its_zero(client):
@@ -192,15 +229,20 @@ def test_the_published_contract_does_not_change():
     assert "/metrics" not in application.openapi()["paths"]
 
 
-def test_a_broken_instrumentation_never_breaks_a_request(monkeypatch):
-    class Broken:
-        def labels(self, *values):
-            raise ValueError("the instrumentation is broken")
+class Broken:
+    """A collector that cannot take a reading."""
 
+    def labels(self, *values):
+        raise ValueError("the instrumentation is broken")
+
+
+def test_a_broken_instrumentation_never_breaks_a_request(monkeypatch):
     complaints: list[tuple] = []
     # Asked of the logger itself: a suite's logging state, alembic's say, is none
     # of this test's business.
-    monkeypatch.setattr(instrumentation_module.logger, "exception", lambda *said: complaints.append(said))
+    monkeypatch.setattr(
+        instrumentation_module.logger, "exception", lambda *said: complaints.append(said)
+    )
     application, instrumentation = an_application()
     instrumentation.requests = Broken()
     with TestClient(application, raise_server_exceptions=False) as client:
@@ -211,7 +253,9 @@ def test_a_broken_instrumentation_never_breaks_a_request(monkeypatch):
 
 def test_the_services_own_readings_are_kept_under_the_same_rule(monkeypatch):
     complaints: list[tuple] = []
-    monkeypatch.setattr(instrumentation_module.logger, "exception", lambda *said: complaints.append(said))
+    monkeypatch.setattr(
+        instrumentation_module.logger, "exception", lambda *said: complaints.append(said)
+    )
     _, instrumentation = an_application()
     kept: list[str] = []
 
@@ -239,7 +283,10 @@ def test_statements_are_timed_by_their_kind_and_failures_are_counted(tmp_path):
         connection.execute(text("SELECT id FROM thing"))
         held = generate_latest(instrumentation.registry).decode()
     # While a request holds a connection, the pool says so.
-    pool_then = (sample(held, "db_pool_connections", state="in_use"), sample(held, "db_pool_connections", state="idle"))
+    pool_then = (
+        sample(held, "db_pool_connections", state="in_use"),
+        sample(held, "db_pool_connections", state="idle"),
+    )
     assert pool_then == (1, 0)
     with pytest.raises(IntegrityError):
         with engine.begin() as connection:
@@ -282,6 +329,115 @@ def test_the_event_loop_is_watched_while_the_application_runs(monkeypatch):
     lag = sample(body, "python_event_loop_lag_seconds")
     assert lag >= 0.04
     assert instrumentation._loop_watcher is None
+
+
+# --- kafka ---
+
+
+def _timed(body: str, histogram: str, topic: str, outcome: str) -> float:
+    """How many readings one child of a histogram has: its count, a sample with its own labels alone."""
+    counted = [
+        value
+        for name, labels, value in samples(body)
+        if name == histogram and labels == {"topic": topic, "outcome": outcome}
+    ]
+    assert len(counted) == 1
+    return counted[0]
+
+
+def test_a_send_is_counted_and_timed_by_what_the_broker_answered():
+    _, instrumentation = an_application()
+    instrumentation.producer_answered(PRODUCED, SENT, 0.02)
+    instrumentation.producer_answered(PRODUCED, SENT, 0.03)
+    instrumentation.producer_answered(PRODUCED, FAILED, 10.0)
+
+    body = generate_latest(instrumentation.registry).decode()
+    sent, failed = dict(topic=PRODUCED, outcome=SENT), dict(topic=PRODUCED, outcome=FAILED)
+    assert (
+        sample(body, "kafka_producer_messages", **sent),
+        sample(body, "kafka_producer_messages", **failed),
+    ) == (2, 1)
+    assert (
+        _timed(body, "kafka_producer_send_duration_seconds", PRODUCED, SENT),
+        _timed(body, "kafka_producer_send_duration_seconds", PRODUCED, FAILED),
+    ) == (2, 1)
+    # Where the time was put: the failed send, of ten seconds, in the last bucket alone.
+    assert sample(body, "kafka_producer_send_duration_seconds", le="10.0", **failed) == 1
+    assert sample(body, "kafka_producer_send_duration_seconds", le="5.0", **failed) == 0
+
+
+def test_a_delivery_is_counted_and_timed_by_how_it_ended():
+    _, instrumentation = an_application()
+    for outcome in (HANDLED, RETRIED, DROPPED):
+        instrumentation.delivery_ended(CONSUMED, outcome, 0.01)
+
+    body = generate_latest(instrumentation.registry).decode()
+    assert [
+        sample(body, "kafka_consumer_deliveries", topic=CONSUMED, outcome=outcome)
+        for outcome in (HANDLED, RETRIED, DROPPED)
+    ] == [1, 1, 1]
+    assert [
+        _timed(body, "kafka_consumer_processing_duration_seconds", CONSUMED, outcome)
+        for outcome in (HANDLED, RETRIED, DROPPED)
+    ] == [1, 1, 1]
+
+
+def test_every_series_of_the_topics_a_service_has_is_in_the_first_scrape_at_zero():
+    """A failure is rare: its series must be there before the first one, or its first rise is seen by no rate."""
+    instrumentation = Instrumentation(producing=(PRODUCED,), consuming=(CONSUMED,))
+    body = generate_latest(instrumentation.registry).decode()
+
+    assert [
+        sample(body, "kafka_producer_messages", topic=PRODUCED, outcome=outcome)
+        for outcome in (SENT, FAILED)
+    ] == [0, 0]
+    assert [
+        sample(body, "kafka_consumer_deliveries", topic=CONSUMED, outcome=outcome)
+        for outcome in (HANDLED, RETRIED, DROPPED)
+    ] == [0, 0, 0]
+    assert _timed(body, "kafka_producer_send_duration_seconds", PRODUCED, FAILED) == 0
+    assert _timed(body, "kafka_consumer_processing_duration_seconds", CONSUMED, DROPPED) == 0
+
+
+def test_a_service_has_series_of_its_topics_and_of_the_sides_it_has():
+    body = generate_latest(Instrumentation(producing=(PRODUCED,)).registry).decode()
+    assert sample(body, "kafka_producer_messages", topic=PRODUCED, outcome=SENT) == 0
+    # It reads nothing from Kafka: not one reading of the consumer's, and nothing of another topic.
+    names = {name for name, _, _ in samples(body) if name.startswith("kafka_")}
+    assert names == {"kafka_producer_messages", "kafka_producer_send_duration_seconds"}
+    assert sample(body, "kafka_producer_messages", topic=CONSUMED, outcome=SENT) is None
+
+
+def test_a_topic_outside_the_platform_is_other():
+    instrumentation = Instrumentation(producing=("a.topic.of.another.kind",))
+    instrumentation.producer_answered("a.topic.of.another.kind", SENT, 0.01)
+
+    body = generate_latest(instrumentation.registry).decode()
+    assert sample(body, "kafka_producer_messages", topic=OTHER, outcome=SENT) == 1
+    assert (
+        sample(body, "kafka_producer_messages", topic=OTHER, outcome=FAILED) == 0
+    )  # made with the topic
+    assert "another.kind" not in body
+    assert (topic_of(PRODUCED), topic_of(None), topic_of("kafka")) == (PRODUCED, OTHER, OTHER)
+
+
+def test_a_broken_kafka_counter_never_reaches_a_send_nor_a_delivery(monkeypatch):
+    complaints: list[tuple] = []
+    monkeypatch.setattr(
+        instrumentation_module.logger, "exception", lambda *said: complaints.append(said)
+    )
+    _, instrumentation = an_application()
+    instrumentation.producer_messages = Broken()
+    instrumentation.consumer_seconds = Broken()
+
+    instrumentation.producer_answered(PRODUCED, SENT, 0.01)  # raises nothing
+    instrumentation.producer_answered(PRODUCED, SENT, 0.01)
+    instrumentation.delivery_ended(CONSUMED, HANDLED, 0.01)
+
+    # One line for all of it, and the deliveries are still counted: another collector took them.
+    assert len(complaints) == 1
+    body = generate_latest(instrumentation.registry).decode()
+    assert sample(body, "kafka_consumer_deliveries", topic=CONSUMED, outcome=HANDLED) == 1
 
 
 # --- the names of things ---

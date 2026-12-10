@@ -24,6 +24,7 @@ from app.infrastructure.events import (
     runtime,
 )
 from app.infrastructure.events.consumer import LagSample, behind_the_end
+from app.infrastructure.instrumentation import Instrumentation
 from tests.support.tracing import Kept
 
 PUBLISHER = "ledger-outbox-publisher"
@@ -93,8 +94,8 @@ def _installed(monkeypatch, consumer_type=Recorder) -> tuple[list, dict[str, Rec
         built["consumer"].name = "consumer"
         return built["consumer"]
 
-    def broker(bootstrap_servers: str) -> Recorder:
-        built["broker"] = Recorder(bootstrap_servers, timeline=timeline)
+    def broker(bootstrap_servers: str, **kwargs) -> Recorder:
+        built["broker"] = Recorder(bootstrap_servers, timeline=timeline, **kwargs)
         built["broker"].name = "broker"
         return built["broker"]
 
@@ -123,6 +124,7 @@ def test_the_runtime_consumes_account_events_in_the_service_own_group(monkeypatc
     assert consumer.kwargs["bootstrap_servers"] == "127.0.0.1:29092"
     assert isinstance(consumer.kwargs["handler"].__self__, AccountLifecycleHandler)
     assert consumer.kwargs["tracing"] is None  # none was given: no span is made of a delivery
+    assert consumer.kwargs["instrumentation"] is None  # and nothing is told of a send or a delivery
 
 
 def test_the_consumer_keeps_what_it_gives_up_on_and_retries_as_the_settings_say(monkeypatch) -> None:
@@ -146,6 +148,25 @@ def test_the_consumer_is_given_the_application_s_tracing(monkeypatch) -> None:
     asyncio.run(scenario())
 
     assert built["consumer"].kwargs["tracing"] is tracing
+
+
+def test_the_broker_and_the_consumer_are_given_the_application_s_instrumentation(
+    monkeypatch,
+) -> None:
+    """What the broker answered of each event published, and how each delivery ended, is told to it."""
+    instrumentation = Instrumentation()
+    _, built = _installed(monkeypatch)
+
+    async def scenario() -> None:
+        events = runtime.start_events_runtime(
+            _settings(), object(), instrumentation=instrumentation
+        )
+        await events.stop()
+
+    asyncio.run(scenario())
+
+    assert built["broker"].kwargs["instrumentation"] is instrumentation
+    assert built["consumer"].kwargs["instrumentation"] is instrumentation
 
 
 def test_it_publishes_the_outbox_on_the_ledger_topic_through_the_broker(monkeypatch) -> None:

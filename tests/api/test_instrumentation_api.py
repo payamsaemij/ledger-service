@@ -10,6 +10,8 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
+from app.infrastructure.events import ACCOUNT_EVENTS_TOPIC, LEDGER_EVENTS_TOPIC
+from app.infrastructure.instrumentation import DROPPED, FAILED, HANDLED, RETRIED, SENT
 from app.main import create_app
 from tests.api.conftest import SUITE_SETTINGS
 from tests.support.api import AUTH, OPERATIONS, RESERVATIONS, TRANSFER
@@ -52,6 +54,31 @@ def test_every_outcome_has_its_series_at_zero_before_anything_was_answered() -> 
 
     assert set(counted.values()) == {0}
     assert sample(body, "ledger_posting_operations", outcome="NOT_AN_OUTCOME") is None
+
+
+def test_every_series_of_its_kafka_topics_is_at_zero_before_any_event_was_sent() -> None:
+    """The ledger publishes to one topic and reads from another: each outcome of each is in the
+    first scrape, at zero — a first failure shows its first rise to a rate then."""
+    with TestClient(create_app(SUITE_SETTINGS)) as fresh:
+        body = fresh.get("/metrics").text
+
+    sent = {
+        outcome: sample(body, "kafka_producer_messages", topic=LEDGER_EVENTS_TOPIC, outcome=outcome)
+        for outcome in (SENT, FAILED)
+    }
+    delivered = {
+        outcome: sample(
+            body, "kafka_consumer_deliveries", topic=ACCOUNT_EVENTS_TOPIC, outcome=outcome
+        )
+        for outcome in (HANDLED, RETRIED, DROPPED)
+    }
+    assert set(sent.values()) == set(delivered.values()) == {0}
+    # And of no topic it does not have.
+    assert not any(
+        labels["topic"] not in (LEDGER_EVENTS_TOPIC, ACCOUNT_EVENTS_TOPIC)
+        for name, labels, _ in samples(body)
+        if name.startswith("kafka_")
+    )
 
 
 #: A reversal of the transfer every test posts, and an adjustment giving its fee back.

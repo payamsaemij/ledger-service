@@ -10,12 +10,14 @@ down. When the event itself cannot be published it says so
 
 import json
 import logging
+import time
 from collections.abc import Mapping
 
 from kafka import KafkaProducer
 from kafka.errors import MessageSizeTooLargeError
 
 from app.application.ledger.exceptions import EventUnpublishableError
+from app.infrastructure.instrumentation import FAILED, SENT, Instrumentation
 from app.infrastructure.tracing import record_headers
 
 logger = logging.getLogger(__name__)
@@ -35,6 +37,10 @@ class KafkaEventBroker:
     is discarded and the next publish reconnects. The envelope is the
     record's value; the trace the event was recorded in is one header of
     the record (``traceparent``) and nothing more.
+
+    Every publish that reaches the broker's door is told to the
+    instrumentation as it ends — sent, or failed — with how long it took
+    (banking-observability, ``docs/standards/metrics.md``).
     """
 
     def __init__(
@@ -43,11 +49,14 @@ class KafkaEventBroker:
         *,
         send_timeout_seconds: float = 10.0,
         bootstrap_timeout_seconds: float = 5.0,
+        instrumentation: Instrumentation | None = None,
     ) -> None:
         self._bootstrap_servers = bootstrap_servers
         self._send_timeout_seconds = send_timeout_seconds
         self._bootstrap_timeout_ms = int(bootstrap_timeout_seconds * 1000)
         self._producer: KafkaProducer | None = None
+        #: Told what the broker answered of each send; ``None`` where nothing is told.
+        self._instrumentation = instrumentation
 
     def publish(
         self,
@@ -62,13 +71,22 @@ class KafkaEventBroker:
             key_bytes = key.encode("utf-8")
             record = json.dumps(dict(envelope)).encode("utf-8")
         except (TypeError, ValueError) as error:
+            # Never a send: nothing was handed to the broker's door.
             raise EventUnpublishableError(f"the event cannot be serialized: {error}") from error
-        producer = self._producer_or_create()
+        began = time.perf_counter()
+        outcome = FAILED
         try:
-            future = producer.send(
-                topic, key=key_bytes, value=record, headers=record_headers(trace_parent)
-            )
-            future.get(timeout=self._send_timeout_seconds)
+            try:
+                self._send(topic, key_bytes, record, trace_parent)
+                outcome = SENT
+            finally:
+                # As the send ends and before the producer is discarded below:
+                # the time is the broker's, and a send that failed at the
+                # door — no producer could be made — is a send that failed.
+                if self._instrumentation is not None:
+                    self._instrumentation.producer_answered(
+                        topic, outcome, time.perf_counter() - began
+                    )
         except _REFUSED_RECORD as error:
             self.close()
             raise EventUnpublishableError(f"the broker refused the record: {error}") from error
@@ -77,6 +95,12 @@ class KafkaEventBroker:
             # the next publish reconnects from scratch.
             self.close()
             raise
+
+    def _send(self, topic: str, key: bytes, record: bytes, trace_parent: str | None) -> None:
+        """Hand one record to the producer and wait for what the broker says of it."""
+        producer = self._producer_or_create()
+        future = producer.send(topic, key=key, value=record, headers=record_headers(trace_parent))
+        future.get(timeout=self._send_timeout_seconds)
 
     def close(self) -> None:
         """Discard the producer; the next publish, if any, reconnects."""

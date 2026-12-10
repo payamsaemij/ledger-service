@@ -27,10 +27,16 @@ trace of its own where the record carries none. A failure is on the span by
 the class of what raised; what the policy then does with it is as it was.
 The span is open from before the record is read: one that is not even JSON
 is dead-lettered inside it, and never reaches its handler.
+
+Each delivery is told to the instrumentation as it ends — handled, retried
+or dropped — with how long its handling took, from the record being read
+until the handler returned or raised (banking-observability,
+``docs/standards/metrics.md``).
 """
 
 import json
 import logging
+import time
 from collections.abc import Callable
 from enum import Enum
 from typing import Any, Protocol
@@ -40,6 +46,7 @@ from kafka.structs import TopicPartition
 from app.application.ledger.events.envelope import identify
 from app.application.ledger.events.ports import DeadLetter, DeadLetterRecorder, Failure
 from app.application.ledger.exceptions import UnprocessableEventError, described
+from app.infrastructure.instrumentation import DROPPED, HANDLED, RETRIED, Instrumentation
 from app.infrastructure.tracing import AMessage, Tracing, handling, trace_parent_in
 
 logger = logging.getLogger(__name__)
@@ -110,6 +117,7 @@ class EventDelivery:
         max_backoff_seconds: float = MAX_BACKOFF_SECONDS,
         pause: Callable[[float], bool],
         tracing: Tracing | None = None,
+        instrumentation: Instrumentation | None = None,
     ) -> None:
         self._handler = handler
         self._handler_name = handler_name
@@ -121,6 +129,8 @@ class EventDelivery:
         self._max_backoff_seconds = max_backoff_seconds
         #: Waits the given seconds; True when a stop was requested meanwhile.
         self._pause = pause
+        #: Told how each delivery ends; ``None`` where nothing is told.
+        self._instrumentation = instrumentation
         self._attempts = DeliveryAttempts()
 
     def deliver(self, consumer: Consumer, message: Any) -> Outcome:
@@ -135,11 +145,13 @@ class EventDelivery:
         with handling(
             self._tracing, trace_parent_in(message.headers), message.topic
         ) as message_span:
+            began = time.perf_counter()  # with the span: before the record is read
             try:
                 event = json.loads(message.value.decode("utf-8"))
             except (UnicodeDecodeError, ValueError) as error:
                 # It will not be JSON however often it is delivered.
                 self._said_by(message_span, error)
+                self._counted(message.topic, DROPPED, began)
                 return self._dead_letter(
                     consumer,
                     message,
@@ -153,6 +165,7 @@ class EventDelivery:
             except UnprocessableEventError as error:
                 # The event can never be applied as it is: delivering it again cannot help.
                 self._said_by(message_span, error)
+                self._counted(message.topic, DROPPED, began)
                 return self._dead_letter(
                     consumer,
                     message,
@@ -164,6 +177,9 @@ class EventDelivery:
             except Exception as error:  # noqa: BLE001 - a handler's errors are data to this loop
                 self._said_by(message_span, error)
                 attempt = self._attempts.record_failure(key)
+                self._counted(
+                    message.topic, DROPPED if attempt >= self._max_attempts else RETRIED, began
+                )
                 if attempt >= self._max_attempts:
                     return self._dead_letter(
                         consumer,
@@ -185,6 +201,7 @@ class EventDelivery:
                     exc_info=error,
                 )
             else:
+                self._counted(message.topic, HANDLED, began)
                 self._attempts.clear(key)
                 consumer.commit()
                 return Outcome.HANDLED
@@ -192,6 +209,16 @@ class EventDelivery:
         if self._pause(wait):
             return Outcome.STOP
         return Outcome.RETRY
+
+    def _counted(self, topic: str, outcome: str, began: float) -> None:
+        """Tell the instrumentation how a delivery ended, and how long its handling took.
+
+        Told where the outcome becomes known — the handler returned, or it
+        raised — so that the time is the handling's: not the keeping of a dead
+        letter, and not the wait before the next delivery.
+        """
+        if self._instrumentation is not None:
+            self._instrumentation.delivery_ended(topic, outcome, time.perf_counter() - began)
 
     @staticmethod
     def _said_by(message_span: AMessage | None, error: Exception) -> None:

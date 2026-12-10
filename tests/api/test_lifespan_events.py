@@ -145,8 +145,8 @@ class TestWhatAStartLeavesBehind:
 def test_the_event_workers_start_with_the_app_and_stop_before_its_engine(monkeypatch) -> None:
     timeline, started = [], []
 
-    def record(settings, session_factory, *, tracing):
-        started.append((settings, session_factory, tracing))
+    def record(settings, session_factory, *, tracing, instrumentation):
+        started.append((settings, session_factory, tracing, instrumentation))
         return FakeRuntime(timeline)
 
     monkeypatch.setattr("app.main.start_events_runtime", record)
@@ -162,10 +162,12 @@ def test_the_event_workers_start_with_the_app_and_stop_before_its_engine(monkeyp
 
     # The workers open units of work: both are down before the engine goes.
     assert timeline == ["events stopped", "engine disposed"]
-    started_settings, started_session_factory, started_tracing = started[0]
+    started_settings, started_session_factory, started_tracing, started_metrics = started[0]
     assert started_settings is settings
     # Each message the consumer delivers is a span of the application's tracing.
     assert started_tracing is application.state.tracing
+    # And what Kafka answered of each send, and of each delivery, is told to its instrumentation.
+    assert started_metrics is application.state.instrumentation
 
 
 def test_the_consumer_lag_reaches_the_metrics(monkeypatch) -> None:
@@ -178,7 +180,7 @@ def test_the_consumer_lag_reaches_the_metrics(monkeypatch) -> None:
 
     monkeypatch.setattr(
         "app.main.start_events_runtime",
-        lambda settings, session_factory, *, tracing: MeasuringRuntime([]),
+        lambda settings, session_factory, *, tracing, instrumentation: MeasuringRuntime([]),
     )
     settings = SUITE_SETTINGS.model_copy(
         update={

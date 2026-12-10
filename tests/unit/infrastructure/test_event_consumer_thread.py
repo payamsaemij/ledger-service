@@ -12,12 +12,15 @@ import logging
 from types import SimpleNamespace
 
 from kafka.structs import TopicPartition
+from prometheus_client import generate_latest
 
 from app.application.ledger.events.ports import Failure
 from app.application.ledger.exceptions import UnprocessableEventError
 from app.infrastructure.events.consumer import EventConsumerThread
+from app.infrastructure.instrumentation import DROPPED, HANDLED, RETRIED, Instrumentation
 from app.infrastructure.logging import span_open
 from tests.support.events import A_CALLERS_SPAN, A_TRACE, A_TRACE_PARENT, DeadLetters
+from tests.support.metrics import sample
 from tests.support.tracing import CONSUMER, Kept
 
 PARTITION = TopicPartition("account.events.v1", 0)
@@ -76,6 +79,7 @@ def _thread(
     measure_lag=None,
     lag_sample_seconds: float = 30.0,
     tracing=None,
+    instrumentation=None,
 ) -> EventConsumerThread:
     """A consumer thread whose broker is the given consumers, one per connection."""
     connections = iter(consumers)
@@ -93,6 +97,7 @@ def _thread(
         measure_lag=measure_lag,
         connect=connect or (lambda: next(connections)),
         tracing=tracing,
+        instrumentation=instrumentation,
     )
 
 
@@ -398,3 +403,24 @@ def test_each_message_goes_to_its_handler_in_the_trace_its_record_came_in() -> N
     assert (first["trace_id"], first["parent_span_id"]) == (A_TRACE, A_CALLERS_SPAN)
     assert (second["trace_id"], second["parent_span_id"]) == ("1" * 32, "2" * 16)
     assert consumer.commits == 2
+
+
+def test_each_delivery_the_thread_makes_is_told_to_the_instrumentation() -> None:
+    """The thread hands the delivery the instrumentation it was given."""
+    instrumentation, thread = Instrumentation(consuming=("account.events.v1",)), None
+
+    def handler(message) -> None:
+        if message["n"] == 2:
+            thread.stop()
+
+    thread = _thread(
+        handler, [FakeConsumer([[_message(1), _message(2)]])], instrumentation=instrumentation
+    )
+
+    _run(thread)
+
+    body = generate_latest(instrumentation.registry).decode()
+    assert [
+        sample(body, "kafka_consumer_deliveries", topic="account.events.v1", outcome=outcome)
+        for outcome in (HANDLED, RETRIED, DROPPED)
+    ] == [2, 0, 0]
