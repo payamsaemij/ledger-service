@@ -31,6 +31,7 @@ from app.infrastructure.events import (
 )
 from app.infrastructure.events.broker import KafkaEventBroker
 from app.infrastructure.events.consumer import EventConsumerThread, LagSample, behind_the_end
+from app.infrastructure.instrumentation import Instrumentation
 from app.infrastructure.tracing import Tracing
 
 logger = logging.getLogger(__name__)
@@ -86,13 +87,16 @@ def start_events_runtime(
     session_factory: sessionmaker[Session],
     *,
     tracing: Tracing | None = None,
+    instrumentation: Instrumentation | None = None,
 ) -> EventsRuntime:
     """Build and start the outbox publisher and the account-events consumer.
 
     ``tracing`` is the application's: each message the consumer delivers is
-    a span of it, in the trace the record came in.
+    a span of it, in the trace the record came in. ``instrumentation`` is
+    told what the broker answered of each event published, and how each
+    delivery ended.
     """
-    broker = KafkaEventBroker(settings.kafka_bootstrap_servers)
+    broker = KafkaEventBroker(settings.kafka_bootstrap_servers, instrumentation=instrumentation)
     publisher = OutboxPublisher(
         outbox=SqlAlchemyEventOutbox(session_factory),
         broker=broker,
@@ -115,6 +119,7 @@ def start_events_runtime(
         retry_backoff_seconds=settings.event_retry_backoff_seconds,
         measure_lag=behind_the_end,
         tracing=tracing,
+        instrumentation=instrumentation,
     )
     consumer.start()
     logger.info(

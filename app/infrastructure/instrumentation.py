@@ -1,6 +1,6 @@
 """The service's instrumentation: what Prometheus reads of this process.
 
-Three families, kept in a registry that belongs to the application — never the
+Four families, kept in a registry that belongs to the application — never the
 library's global one, so that two applications in one process, as in the test
 suites, do not mix their counts.
 
@@ -10,6 +10,10 @@ suites, do not mix their counts.
   call site is changed.
 - The process and the Python runtime are read by the client library, and the
   event loop by one task started with the application.
+- What Kafka answered of the service's sends, and how each delivery of a
+  message to its handler ended, is told by the service's Kafka adapters
+  through ``producer_answered`` and ``delivery_ended`` — for the topics the
+  service told this it has.
 - What the service counted of its own work — its operations, by outcome — is
   kept beside these on the same registry, by a module of the service's own,
   and recorded through ``record``.
@@ -27,7 +31,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from typing import Any
 
@@ -53,6 +57,24 @@ METRICS_PATH = "/metrics"
 REQUEST_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
 #: The buckets of a statement's duration, in seconds.
 STATEMENT_BUCKETS = (0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0)
+#: The buckets of a send to Kafka and of the handling of a delivery, in
+#: seconds: from the millisecond a send to a broker on the same host takes,
+#: as measured, to the ten seconds a service waits for the broker's answer.
+KAFKA_BUCKETS = (0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
+
+#: The topics of the platform: the values the ``topic`` label of the Kafka
+#: metrics takes. A topic outside them is ``other`` — a service's settings may
+#: name one.
+TOPICS = frozenset(
+    {"customer.events.v1", "account.events.v1", "transfer.events.v1", "ledger.events.v1"}
+)
+#: What the broker answered of a send: it took the record, or it did not.
+SENT = "sent"
+FAILED = "failed"
+#: How a delivery of a message to its handler ended.
+HANDLED = "handled"
+RETRIED = "retried"
+DROPPED = "dropped"
 
 #: The methods named in the ``method`` label. Any other is ``OTHER``: a client
 #: may send any word it likes as a method, and a label's values must be known
@@ -102,6 +124,11 @@ def route_of(scope: Mapping[str, Any]) -> str:
     return declared
 
 
+def topic_of(topic: object) -> str:
+    """The label for a topic of Kafka: one of the platform's, or ``other``."""
+    return topic if isinstance(topic, str) and topic in TOPICS else OTHER
+
+
 def status_class(status: int) -> str:
     """The label for an answer: ``2xx``, ``4xx``, ``5xx`` — a class, never the code."""
     return f"{status // 100}xx" if 100 <= status < 600 else OTHER
@@ -116,9 +143,16 @@ def kind_of(statement: object) -> str:
 
 
 class Instrumentation:
-    """The collectors of one application, and what feeds them."""
+    """The collectors of one application, and what feeds them.
 
-    def __init__(self) -> None:
+    ``producing`` and ``consuming`` are the topics of Kafka the service sends
+    events to and reads them from: every series of the Kafka metrics is made
+    for them at once, so that each is in the first scrape, at zero — a
+    failure, which is rare, shows its first rise to ``rate()`` then. A service
+    with no such topic has no series of that side.
+    """
+
+    def __init__(self, *, producing: Iterable[str] = (), consuming: Iterable[str] = ()) -> None:
         self.registry = CollectorRegistry()
         # What the library knows how to read of the process and of Python.
         self.registry.register(PLATFORM_COLLECTOR)
@@ -155,6 +189,49 @@ class Instrumentation:
             "Database statements that failed.",
             registry=self.registry,
         )
+        self.producer_messages: Counter = Counter(
+            "kafka_producer_messages",
+            "Events sent to Kafka, by topic and by what the broker answered. sent: it acknowledged"
+            " the record. failed: it did not, and the event waits in the outbox to be sent again."
+            " One count for every send, a retried event among them. Never decreases.",
+            ["topic", "outcome"],
+            registry=self.registry,
+        )
+        self.producer_seconds: Histogram = Histogram(
+            "kafka_producer_send_duration_seconds",
+            "How long one send to Kafka took, in seconds, by topic and by what the broker"
+            " answered: from the record being handed to the producer until the broker"
+            " acknowledged it, or until the service gave up on it.",
+            ["topic", "outcome"],
+            buckets=KAFKA_BUCKETS,
+            registry=self.registry,
+        )
+        self.consumer_deliveries: Counter = Counter(
+            "kafka_consumer_deliveries",
+            "Deliveries of a message of Kafka to its handler, by topic and by how the delivery"
+            " ended. handled: the handler returned. retried: it raised, and the message is"
+            " delivered again. dropped: it raised on the last delivery the service allows, and"
+            " the consumer moves past the message. One count for every delivery. Never"
+            " decreases.",
+            ["topic", "outcome"],
+            registry=self.registry,
+        )
+        self.consumer_seconds: Histogram = Histogram(
+            "kafka_consumer_processing_duration_seconds",
+            "How long the handling of one delivery took, in seconds, by topic and by how the"
+            " delivery ended: from the record being read until the handler returned or raised.",
+            ["topic", "outcome"],
+            buckets=KAFKA_BUCKETS,
+            registry=self.registry,
+        )
+        for topic in sorted({topic_of(topic) for topic in producing}):
+            for outcome in (SENT, FAILED):
+                self.producer_messages.labels(topic, outcome)
+                self.producer_seconds.labels(topic, outcome)
+        for topic in sorted({topic_of(topic) for topic in consuming}):
+            for outcome in (HANDLED, RETRIED, DROPPED):
+                self.consumer_deliveries.labels(topic, outcome)
+                self.consumer_seconds.labels(topic, outcome)
         self.pool: Gauge = Gauge(
             "db_pool_connections",
             "Connections of the pool, by whether a request holds them.",
@@ -264,6 +341,28 @@ class Instrumentation:
         """
         worst, self._worst_lag = self._worst_lag, 0.0
         return worst
+
+    # --- kafka ---
+
+    def producer_answered(self, topic: str, outcome: str, seconds: float) -> None:
+        """One send of an event to Kafka is over: counted and timed by what the broker answered."""
+
+        def record() -> None:
+            known = topic_of(topic)
+            self.producer_messages.labels(known, outcome).inc()
+            self.producer_seconds.labels(known, outcome).observe(seconds)
+
+        self._safely(record)
+
+    def delivery_ended(self, topic: str, outcome: str, seconds: float) -> None:
+        """One delivery of a message to its handler is over: counted and timed by how it ended."""
+
+        def record() -> None:
+            known = topic_of(topic)
+            self.consumer_deliveries.labels(known, outcome).inc()
+            self.consumer_seconds.labels(known, outcome).observe(seconds)
+
+        self._safely(record)
 
     # --- the service's own ---
 

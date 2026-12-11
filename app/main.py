@@ -24,6 +24,7 @@ from app.infrastructure.config import Settings
 from app.infrastructure.db.engine import create_db_engine, create_session_factory
 from app.infrastructure.db.repositories.reconciliation import SqlAlchemyReconciliationQueries
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
+from app.infrastructure.events import ACCOUNT_EVENTS_TOPIC, LEDGER_EVENTS_TOPIC
 from app.infrastructure.events.runtime import EventsRuntime, start_events_runtime
 from app.infrastructure.http.correlation import current_request_id
 from app.infrastructure.instrumentation import Instrumentation
@@ -99,7 +100,10 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     events: EventsRuntime | None = None
     if settings.events_enabled:
         application.state.events = events = start_events_runtime(
-            settings, application.state.session_factory, tracing=application.state.tracing
+            settings,
+            application.state.session_factory,
+            tracing=application.state.tracing,
+            instrumentation=application.state.instrumentation,
         )
 
     # Reconciliation compares the ledger's records with each other and keeps
@@ -214,7 +218,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         telemetry=_NO_FRAMEWORK_TELEMETRY,
     )
     application.add_middleware(RequestIDMiddleware)
-    instrumentation = Instrumentation()
+    # The topics the ledger has on Kafka: every series of their metrics is
+    # made here, in the first scrape.
+    instrumentation = Instrumentation(
+        producing=(LEDGER_EVENTS_TOPIC,), consuming=(ACCOUNT_EVENTS_TOPIC,)
+    )
     application.state.instrumentation = instrumentation
     application.state.posting_metrics = PostingCounters(instrumentation)
     application.add_middleware(RequestMetricsMiddleware, instrumentation=instrumentation)

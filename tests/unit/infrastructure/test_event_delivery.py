@@ -5,8 +5,10 @@ fake store: what is committed and when, how long a failing message waits
 for its next delivery, and what is kept of a message the ledger gives up
 on. And the span each delivery is: in the trace the record came in, in
 error where the handling failed, around all that is said and kept of it, and
-changing nothing of the policy. PostgreSQL and the broker are covered by the
-integration suites.
+changing nothing of the policy. And what each delivery tells the
+instrumentation: how it ended, and how long its handling took
+(banking-observability, ``docs/standards/metrics.md``). PostgreSQL and the
+broker are covered by the integration suites.
 """
 
 import json
@@ -17,10 +19,13 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from prometheus_client import generate_latest
 
 from app.application.ledger.events.ports import DeadLetter, Failure
 from app.application.ledger.exceptions import ConflictingAccountEventError, UnprocessableEventError
+from app.infrastructure.events import delivery as delivery_module
 from app.infrastructure.events.delivery import EventDelivery, Outcome
+from app.infrastructure.instrumentation import DROPPED, HANDLED, RETRIED, Instrumentation
 from app.infrastructure.logging import span_open
 from app.infrastructure.tracing import (
     ERROR_TYPE,
@@ -29,6 +34,7 @@ from app.infrastructure.tracing import (
     MESSAGING_SYSTEM,
 )
 from tests.support.events import A_CALLERS_SPAN, A_TRACE, A_TRACE_PARENT, DeadLetters
+from tests.support.metrics import sample, samples
 from tests.support.tracing import CONSUMER, ERROR, Kept, assert_beside_the_standard
 
 HANDLER = "ledger.account-lifecycle"
@@ -87,6 +93,7 @@ def _delivery(
     max_attempts: int = MAX_ATTEMPTS,
     backoff_seconds: float = 1.0,
     tracing=None,
+    instrumentation: Instrumentation | None = None,
 ) -> EventDelivery:
     def pause(seconds: float) -> bool:
         pauses.append(seconds)
@@ -100,6 +107,7 @@ def _delivery(
         backoff_seconds=backoff_seconds,
         pause=pause,
         tracing=tracing,
+        instrumentation=instrumentation,
     )
 
 
@@ -585,3 +593,116 @@ def test_where_no_tracing_is_given_the_handling_runs_with_nothing_open() -> None
     assert delivery.deliver(consumer, _in_a_trace(7)) is Outcome.HANDLED
 
     assert inside == [None]
+
+
+# --- what it tells the instrumentation ---
+
+
+def _told(instrumentation: Instrumentation) -> dict[str, tuple[float | None, float | None]]:
+    """What was told of deliveries of ``account.events.v1``: for each outcome, how many, and how many were timed.
+
+    A timed count is the sample of the histogram that carries the outcome's labels alone.
+    """
+    body = generate_latest(instrumentation.registry).decode()
+    timed = {
+        labels["outcome"]: value
+        for name, labels, value in samples(body)
+        if name == "kafka_consumer_processing_duration_seconds"
+        and set(labels) == {"topic", "outcome"}
+    }
+    return {
+        outcome: (
+            sample(body, "kafka_consumer_deliveries", topic="account.events.v1", outcome=outcome),
+            timed.get(outcome),
+        )
+        for outcome in (HANDLED, RETRIED, DROPPED)
+    }
+
+
+def test_each_delivery_is_told_by_how_it_ended() -> None:
+    instrumentation = Instrumentation()
+    attempts = []
+
+    def handler(message) -> None:
+        attempts.append(message["n"])
+        if message["n"] == 1:  # the first message fails every time it is delivered
+            raise RuntimeError("the database is away")
+
+    delivery = _delivery(handler, [], instrumentation=instrumentation, max_attempts=3)
+    first, consumer = _message(1), FakeConsumer()
+
+    assert delivery.deliver(consumer, first) is Outcome.RETRY
+    assert delivery.deliver(consumer, first) is Outcome.RETRY
+    assert delivery.deliver(consumer, first) is Outcome.DEAD_LETTERED
+    assert delivery.deliver(consumer, _message(2, value=b'{"n": 2}')) is Outcome.HANDLED
+    assert attempts == [1, 1, 1, 2]
+
+    assert _told(instrumentation) == {HANDLED: (1, 1), RETRIED: (2, 2), DROPPED: (1, 1)}
+
+
+def test_a_stop_during_the_retry_pause_is_a_delivery_that_will_be_made_again() -> None:
+    """The handling failed, and the message is delivered again — after a restart, here."""
+    instrumentation = Instrumentation()
+    delivery = _delivery(
+        _failing(RuntimeError("the database is away")),
+        [],
+        instrumentation=instrumentation,
+        stop_during_pause=True,
+    )
+
+    assert delivery.deliver(FakeConsumer(), _message(1)) is Outcome.STOP
+
+    assert _told(instrumentation) == {HANDLED: (None, None), RETRIED: (1, 1), DROPPED: (None, None)}
+
+
+def test_a_record_that_is_not_json_is_one_delivery_dropped() -> None:
+    instrumentation = Instrumentation()
+    delivery = _delivery(lambda message: None, [], instrumentation=instrumentation)
+
+    outcome = delivery.deliver(FakeConsumer(), _message(3, value=b"not json"))
+
+    assert outcome is Outcome.DEAD_LETTERED
+    assert _told(instrumentation) == {HANDLED: (None, None), RETRIED: (None, None), DROPPED: (1, 1)}
+
+
+def test_the_time_of_a_delivery_is_the_handling_s_and_not_what_follows_it(monkeypatch) -> None:
+    """Told where the handler returned or raised: neither the keeping of a dead letter nor the
+    wait before the next delivery is in the time."""
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(delivery_module, "time", SimpleNamespace(perf_counter=lambda: clock.now))
+    instrumentation = Instrumentation()
+
+    class SlowToKeep(DeadLetters):
+        def record(self, dead_letter) -> bool:
+            clock.now = 400.0  # keeping it took a while
+            return super().record(dead_letter)
+
+    def handler(message) -> None:
+        clock.now += 0.25  # the handling took a quarter of a second
+        raise RuntimeError("the database is away")
+
+    def pause(seconds: float) -> bool:
+        clock.now = 500.0  # and then the delivery waited
+        return False
+
+    delivery = EventDelivery(
+        handler,
+        handler_name=HANDLER,
+        dead_letters=SlowToKeep(),
+        max_attempts=2,
+        pause=pause,
+        instrumentation=instrumentation,
+    )
+    consumer = FakeConsumer()
+    clock.now = 10.0
+    assert delivery.deliver(consumer, _message(1)) is Outcome.RETRY
+    clock.now = 20.0
+    assert delivery.deliver(consumer, _message(1)) is Outcome.DEAD_LETTERED
+
+    def waited(outcome: str) -> float:
+        return instrumentation.registry.get_sample_value(
+            "kafka_consumer_processing_duration_seconds_sum",
+            {"topic": "account.events.v1", "outcome": outcome},
+        )
+
+    assert (waited(RETRIED), waited(DROPPED)) == (0.25, 0.25)

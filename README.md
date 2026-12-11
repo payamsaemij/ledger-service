@@ -776,8 +776,9 @@ exported as zero.
 Beside it, `GET /metrics` answers what every service of the platform answers:
 the technical metrics of the platform's metrics standard
 (`banking-observability`, `docs/standards/metrics.md`) — requests, statements,
-the pool, the garbage collector, the event loop and the process — and one
-metric of the ledger's own, which the same standard lets it count:
+the pool, the garbage collector, the event loop, the process and what Kafka
+answered — and one metric of the ledger's own, which the same standard lets
+it count:
 
 | Metric | What it says |
 |---|---|
@@ -790,6 +791,20 @@ is one `DUPLICATE`, never a second posting or a second refusal. A request
 refused before anything is recorded (a `4xx`) counts for nothing here: the
 HTTP metric has it. The two refusals are outcomes and not errors — an error
 rate is `5xx` answers and `db_errors_total`, never them.
+
+What the ledger did with Kafka is on the same answer, for its two topics and
+by the same standard (its section *Kafka: sends and deliveries*):
+
+| Metric | What it says |
+|---|---|
+| `kafka_producer_messages_total{topic, outcome}` | every event the outbox sent to `ledger.events.v1`: `sent` when the broker acknowledged it, `failed` when it did not and the row waits for a later cycle |
+| `kafka_consumer_deliveries_total{topic, outcome}` | every delivery of a message of `account.events.v1` to its handler: `handled`; `retried`, the handler raised and the message is delivered again; `dropped`, it raised on the last delivery allowed — which here is a message kept as a dead letter |
+
+Each has a duration beside it, `kafka_producer_send_duration_seconds` and
+`kafka_consumer_processing_duration_seconds`. A send and a delivery are
+counted each time they happen, so an event delivered three times is three
+deliveries. What the lag, the outbox and the dead letters hold is not here:
+it is behind the token, at `/api/v1/metrics`, as before.
 
 `/metrics` needs no token: it says how many, never who or how much. What says
 how much stays behind `metrics:read`. A restart begins the count again, which

@@ -3,17 +3,24 @@
 The broker itself is covered by the real-broker integration test; these
 tests pin what the adapter decides on its own: what it sends, when it
 reconnects, and — what the publisher relies on — which failures are the
-event's own and which are the broker's.
+event's own and which are the broker's. And what it tells the
+instrumentation of each publish: sent or failed, and how long it took
+(banking-observability, ``docs/standards/metrics.md``).
 """
 
 import json
+from types import SimpleNamespace
 
 import pytest
 from kafka.errors import KafkaTimeoutError, MessageSizeTooLargeError, NoBrokersAvailable
+from prometheus_client import generate_latest
 
 from app.application.ledger.exceptions import EventUnpublishableError
+from app.infrastructure.events import broker as broker_module
 from app.infrastructure.events.broker import KafkaEventBroker
+from app.infrastructure.instrumentation import FAILED, SENT, Instrumentation
 from tests.support.events import A_TRACE_PARENT
+from tests.support.metrics import sample, samples
 
 TOPIC = "ledger.events.v1"
 ENVELOPE = {"event_id": "abc", "payload": {"account_number": "901019700101123456"}}
@@ -147,3 +154,98 @@ def test_a_broker_that_could_not_take_the_event_now_is_raised_as_it_is(producers
     assert producers[0].closed
     broker.publish(TOPIC, "a-key", ENVELOPE)  # the broker is back
     assert len(producers) == 2  # a fresh connection, not the broken one
+
+
+# --- what it tells the instrumentation ---
+
+
+def _told(instrumentation: Instrumentation) -> dict[str, tuple[float | None, float | None]]:
+    """What was told of sends to ``TOPIC``: for each outcome, how many, and how many were timed.
+
+    A timed count is the sample of the histogram that carries the outcome's labels alone.
+    """
+    body = generate_latest(instrumentation.registry).decode()
+    timed = {
+        labels["outcome"]: value
+        for name, labels, value in samples(body)
+        if name == "kafka_producer_send_duration_seconds" and set(labels) == {"topic", "outcome"}
+    }
+    return {
+        outcome: (
+            sample(body, "kafka_producer_messages", topic=TOPIC, outcome=outcome),
+            timed.get(outcome),
+        )
+        for outcome in (SENT, FAILED)
+    }
+
+
+def test_each_publish_is_told_by_what_the_broker_answered(producers) -> None:
+    instrumentation = Instrumentation()
+    broker = KafkaEventBroker("127.0.0.1:9092", instrumentation=instrumentation)
+    broker.publish(TOPIC, "a-key", ENVELOPE)
+    producers[0].loses_the_ack_of = [json.dumps(ENVELOPE).encode()]
+
+    with pytest.raises(KafkaTimeoutError):
+        broker.publish(TOPIC, "a-key", ENVELOPE)  # the broker did not acknowledge it
+
+    assert _told(instrumentation) == {SENT: (1, 1), FAILED: (1, 1)}
+
+
+def test_a_publish_at_whose_door_no_producer_could_be_made_is_a_send_that_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The broker is away and no producer can be made: the publisher waited for it all the same."""
+    instrumentation = Instrumentation(producing=(TOPIC,))
+
+    def none_can_be_made(**config) -> None:
+        raise NoBrokersAvailable()
+
+    monkeypatch.setattr(broker_module, "KafkaProducer", none_can_be_made)
+    broker = KafkaEventBroker("127.0.0.1:9092", instrumentation=instrumentation)
+
+    with pytest.raises(NoBrokersAvailable):
+        broker.publish(TOPIC, "a-key", ENVELOPE)
+
+    assert _told(instrumentation) == {SENT: (0, 0), FAILED: (1, 1)}
+
+
+def test_an_event_that_cannot_be_serialized_is_no_send_at_all(producers) -> None:
+    instrumentation = Instrumentation()
+    broker = KafkaEventBroker("127.0.0.1:9092", instrumentation=instrumentation)
+
+    with pytest.raises(EventUnpublishableError):
+        broker.publish(TOPIC, "a-key", {"payload": {"not": {"a", "set"}}})
+
+    assert _told(instrumentation) == {SENT: (None, None), FAILED: (None, None)}
+
+
+def test_the_time_of_a_failed_send_is_the_broker_s_and_not_the_discarding_s(
+    monkeypatch: pytest.MonkeyPatch, producers
+) -> None:
+    """Told as the send ends, before the producer is discarded — a discarding may wait for seconds."""
+    # The clock: the send that is acknowledged, then the one that fails — and
+    # what it would say once the producer had been discarded.
+    clock = iter((100.0, 100.1, 200.0, 200.5, 205.0))
+    monkeypatch.setattr(
+        broker_module, "time", SimpleNamespace(perf_counter=lambda: next(clock, 999.0))
+    )
+    instrumentation = Instrumentation()
+    broker = KafkaEventBroker("127.0.0.1:9092", instrumentation=instrumentation)
+    broker.publish(TOPIC, "a-key", ENVELOPE)  # a producer is made and kept
+    producers[0].loses_the_ack_of = [json.dumps(ENVELOPE).encode()]
+
+    with pytest.raises(KafkaTimeoutError):
+        broker.publish(TOPIC, "a-key", ENVELOPE)
+
+    assert producers[0].closed
+    assert _told(instrumentation)[FAILED] == (1, 1)
+    waited = instrumentation.registry.get_sample_value(
+        "kafka_producer_send_duration_seconds_sum", {"topic": TOPIC, "outcome": FAILED}
+    )
+    assert waited == 0.5
+
+
+def test_nothing_is_told_where_no_instrumentation_was_given(producers) -> None:
+    broker = KafkaEventBroker("127.0.0.1:9092")
+    broker.publish(TOPIC, "a-key", ENVELOPE)
+    assert broker._instrumentation is None
