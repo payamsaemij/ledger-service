@@ -5,7 +5,10 @@ tests pin what the adapter decides on its own: what it sends, when it
 reconnects, and — what the publisher relies on — which failures are the
 event's own and which are the broker's. And what it tells the
 instrumentation of each publish: sent or failed, and how long it took
-(banking-observability, ``docs/standards/metrics.md``).
+(banking-observability, ``docs/standards/metrics.md``). And what it makes of
+each where the application's tracing is given: a span under the span that was
+open when the event was recorded, whose context the record carries
+(banking-observability, ``docs/standards/traces.md``).
 """
 
 import json
@@ -19,11 +22,14 @@ from app.application.ledger.exceptions import EventUnpublishableError
 from app.infrastructure.events import broker as broker_module
 from app.infrastructure.events.broker import KafkaEventBroker
 from app.infrastructure.instrumentation import FAILED, SENT, Instrumentation
+from app.infrastructure.tracing import ERROR_TYPE, trace_parent_of_the_span_open
 from tests.support.events import A_TRACE_PARENT
 from tests.support.metrics import sample, samples
+from tests.support.tracing import ERROR, PRODUCER, UNSET, Kept, the_span
 
 TOPIC = "ledger.events.v1"
 ENVELOPE = {"event_id": "abc", "payload": {"account_number": "901019700101123456"}}
+ENVELOPE_BYTES = json.dumps(ENVELOPE).encode("utf-8")
 
 
 class Future:
@@ -249,3 +255,100 @@ def test_nothing_is_told_where_no_instrumentation_was_given(producers) -> None:
     broker = KafkaEventBroker("127.0.0.1:9092")
     broker.publish(TOPIC, "a-key", ENVELOPE)
     assert broker._instrumentation is None
+
+
+# --- what it makes of each publish ---
+
+
+def _recorded_in(kept: Kept) -> str:
+    """What an outbox row keeps: the context of the span open when its event was recorded."""
+    with kept.tracing.tracer.start_as_current_span("a request"):
+        kept_with_the_event = trace_parent_of_the_span_open()
+    assert kept_with_the_event is not None
+    return kept_with_the_event
+
+
+def test_each_publish_is_a_span_under_the_span_that_was_open_when_its_event_was_recorded(
+    producers,
+) -> None:
+    kept = Kept()
+    broker = KafkaEventBroker("127.0.0.1:9092", tracing=kept.tracing)
+
+    broker.publish(TOPIC, "a-key", ENVELOPE, trace_parent=_recorded_in(kept))
+
+    request = the_span(kept.spans, "a request")
+    published = the_span(kept.spans, f"publish {TOPIC}")
+    assert published["kind"] == PRODUCER
+    assert (published["trace_id"], published["parent_span_id"]) == (
+        request["trace_id"],
+        request["span_id"],
+    )
+    # The record carries the publishing's own context, and the envelope is as it was.
+    ((name, value),) = producers[0].headers[0]
+    assert (name, value.decode().split("-")[1:3]) == (
+        "traceparent",
+        [published["trace_id"], published["span_id"]],
+    )
+    assert producers[0].sent == [(TOPIC, b"a-key", ENVELOPE_BYTES)]
+
+
+@pytest.mark.parametrize(
+    ("what_happens", "raised", "said"),
+    [
+        (
+            lambda producer: setattr(producer, "loses_the_ack_of", [ENVELOPE_BYTES]),
+            KafkaTimeoutError,
+            "KafkaTimeoutError",
+        ),
+        (
+            lambda producer: setattr(producer, "refuses_with", NoBrokersAvailable()),
+            NoBrokersAvailable,
+            "NoBrokersAvailable",
+        ),
+        (
+            lambda producer: setattr(
+                producer, "refuses_with", MessageSizeTooLargeError("too large")
+            ),
+            EventUnpublishableError,
+            "MessageSizeTooLargeError",
+        ),
+    ],
+    ids=["the acknowledgement is lost", "no broker can be reached", "the record is refused"],
+)
+def test_a_publish_that_failed_is_a_span_in_error_by_what_the_broker_raised(
+    producers, what_happens, raised, said
+) -> None:
+    """One span for each attempt: the two that failed say by what, and the one that was sent says nothing."""
+    kept = Kept()
+    broker = KafkaEventBroker("127.0.0.1:9092", tracing=kept.tracing)
+    kept_with_the_event = _recorded_in(kept)
+    # Each failed send costs the producer its connection: the next one is made anew.
+    for _ in range(2):
+        broker.publish(TOPIC, "a-key", ENVELOPE)  # makes a producer where none is
+        what_happens(producers[-1])
+        with pytest.raises(raised):
+            broker.publish(TOPIC, "a-key", ENVELOPE, trace_parent=kept_with_the_event)
+    broker.publish(TOPIC, "a-key", ENVELOPE, trace_parent=kept_with_the_event)  # the broker is back
+
+    request = the_span(kept.spans, "a request")
+    attempts = [held for held in kept.spans if held["name"] == f"publish {TOPIC}"]
+    assert [(held["status"], held["attributes"].get(ERROR_TYPE)) for held in attempts] == [
+        (ERROR, said),
+        (ERROR, said),
+        (UNSET, None),
+    ]
+    assert {held["parent_span_id"] for held in attempts} == {request["span_id"]}
+    # The record of the attempt that was taken carries the publishing that took it.
+    ((_, value),) = producers[-1].headers[0]
+    assert value.decode().split("-")[2] == attempts[-1]["span_id"]
+
+
+def test_a_record_whose_event_kept_no_trace_is_published_with_no_span_and_no_header(
+    producers,
+) -> None:
+    kept = Kept()
+    broker = KafkaEventBroker("127.0.0.1:9092", tracing=kept.tracing)
+
+    broker.publish(TOPIC, "a-key", ENVELOPE)
+
+    assert (producers[0].headers, kept.spans) == ([None], [])

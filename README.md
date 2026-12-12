@@ -499,9 +499,10 @@ Every event is one transaction: its effect, its inbox row and whatever the
 ledger announces are committed together or not at all.
 
 Each delivery of an event to its handler is one span, and the handling runs
-inside it. The span is in the trace the record's `traceparent` header names
-— in Account Service, the trace of the request that caused the event — or
-in a trace of its own where the record carries none.
+inside it. The span is under the span the record's `traceparent` header
+names — Account Service's publishing of the event, in the trace of the
+request that caused it — or the root of a trace of its own where the record
+carries none.
 
 A status event can arrive before the account's opening — the outbox
 publisher retries a failed row later, so order is not guaranteed — and it
@@ -541,10 +542,13 @@ row is written, so a publish that is retried is the same event to every
 consumer. Every event leaves in version 1 of its contract.
 
 The row also keeps the trace the event was recorded in (`trace_parent`,
-written once with the event), and the record leaves with it in its
-`traceparent` header: the service that consumes the event processes it in
-the trace of the request that caused it. The envelope is as the contract
-says, and an event recorded outside every request keeps no trace.
+written once with the event). Each attempt to publish a record is one
+span, `publish ledger.events.v1`, under the span that was open when the
+event was recorded, and the record leaves with that span's context in its
+`traceparent` header: the service that consumes the event processes it
+under the publishing, in the trace of the request that caused it. The
+envelope is as the contract says, and an event recorded outside every
+request keeps no trace: it is published with no span and no header.
 
 | event_type | Written when | Payload |
 |---|---|---|
@@ -993,7 +997,7 @@ observability stack, over OTLP/HTTP. Until then no span is made, and the
 service spends nothing on one. The conventions are the platform's traces
 standard: `banking-observability/docs/standards/traces.md`.
 
-Three spans are made, all by the service itself:
+Four spans are made, all by the service itself:
 
 - **One for each request**, open around the whole of its handling: the
   request's line is written inside it, so the line carries the trace's id
@@ -1006,13 +1010,17 @@ Three spans are made, all by the service itself:
   span.
 - **One for each message** the consumer delivers, open around the handling
   of that message and named `process account.events.v1`.
+- **One for each attempt to publish a record**, from before it is sent until
+  the broker acknowledged it or the attempt failed, and named
+  `publish ledger.events.v1` — where the event kept a trace.
 
 A context travels in `traceparent` alone, as W3C Trace Context writes it.
 A request that comes with one is answered in the caller's trace: its span
 is the child of the call that caused it. (The ledger calls no other
 service over HTTP.) An event the ledger records keeps the trace it was
-recorded in, and its record leaves with it; the consumer reads the header
-of what it delivers. A request or a record that comes with none is in a
+recorded in; each attempt to publish its record is a span under it, and
+the record leaves with that span's context, which the consumer reads. A
+request or a record that comes with none is in a
 trace of the ledger's own. `tracestate` is neither read nor written, and
 whatever a caller's header says of sampling, every span is recorded.
 

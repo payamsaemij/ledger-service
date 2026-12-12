@@ -92,11 +92,14 @@ def start_events_runtime(
     """Build and start the outbox publisher and the account-events consumer.
 
     ``tracing`` is the application's: each message the consumer delivers is
-    a span of it, in the trace the record came in. ``instrumentation`` is
-    told what the broker answered of each event published, and how each
-    delivery ended.
+    a span of it, in the trace the record came in, and each event the broker
+    is asked to publish is one under the span that was open when the event
+    was recorded. ``instrumentation`` is told what the broker answered of
+    each event published, and how each delivery ended.
     """
-    broker = KafkaEventBroker(settings.kafka_bootstrap_servers, instrumentation=instrumentation)
+    broker = KafkaEventBroker(
+        settings.kafka_bootstrap_servers, instrumentation=instrumentation, tracing=tracing
+    )
     publisher = OutboxPublisher(
         outbox=SqlAlchemyEventOutbox(session_factory),
         broker=broker,
