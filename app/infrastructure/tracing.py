@@ -1,7 +1,7 @@
 """The service's tracing: the spans OpenTelemetry makes of its work, where they go, and how the
 trace of one service continues in another.
 
-Four kinds of span are made, all by the service itself and none by a library:
+Five kinds of span are made, all by the service itself and none by a library:
 
 - one for each request, by the middleware in ``app.presentation.middleware`` —
   the outermost, so that the request's line is written inside it and carries
@@ -18,6 +18,13 @@ Four kinds of span are made, all by the service itself and none by a library:
   that published the message kept with the event, so that the message is
   processed in the trace of the request that caused it. A message that
   travelled with none is processed in a trace of its own;
+- one for each record the service sends to Kafka, and one for each attempt
+  of sending it: from before the record is sent until the broker acknowledged
+  it or the send failed. It is under the span that was open when its event
+  was recorded — the publisher's thread has none open — and the record
+  carries this span's own context, so that the consumer's span is its child.
+  An event recorded outside every span is sent with no span, and travels
+  with no context;
 - one for each statement the engine executes inside a span that is open. A
   statement made outside every span, by a periodic pass or at start-up, has
   none: it would be a span of a trace of its own, named by a verb and nothing
@@ -103,13 +110,15 @@ NAMESPACE = "db.namespace"
 #: service, by the name that service gives its own spans.
 PEER_SERVICE = "peer.service"
 
-#: What a message's span says of it: through which system, from which topic,
-#: and what was done with it. Which message it was is on no span, as a
-#: request is told apart by its line and by no span.
+#: What the span of a message says of it, as it is published and as it is
+#: processed: through which system, to or from which topic, and what was done
+#: with it. Which message it was is on no span, as a request is told apart by
+#: its line and by no span.
 MESSAGING_SYSTEM = "messaging.system"
 MESSAGING_DESTINATION = "messaging.destination.name"
 MESSAGING_OPERATION = "messaging.operation.name"
 KAFKA = "kafka"
+PUBLISH = "publish"
 PROCESS = "process"
 
 #: The one place a context travels in, as W3C Trace Context writes it: a
@@ -199,7 +208,8 @@ def callers_span(headers: Iterable[tuple[bytes, bytes]]) -> Context:
 def trace_parent_of_the_span_open() -> str | None:
     """The ``traceparent`` of the span open where this is asked.
 
-    It is what is kept with an event, to travel with it.
+    It is what is kept with an event: the sending of its record is a span
+    under the span it names.
 
     An event is published later, by a thread of the service's own where no
     span is open: what travels with it is what was open when it was recorded.
@@ -208,6 +218,11 @@ def trace_parent_of_the_span_open() -> str | None:
     span = trace.get_current_span()
     if not span.get_span_context().is_valid:
         return None
+    return _context_of(span)
+
+
+def _context_of(span: trace.Span) -> str | None:
+    """The ``traceparent`` of ``span``: the context a call is sent with, and a record."""
     kept: dict[str, str] = {}
     _PROPAGATOR.inject(kept, context=trace.set_span_in_context(span), setter=_THE_CALLEE)
     return kept.get(TRACE_PARENT)
@@ -402,6 +417,93 @@ def handling(
     finally:
         otel_context.detach(token)
         span.end()
+
+
+class APublish:
+    """A record's publishing: the span made of sending it, and the headers the record goes with.
+
+    ``headers`` is what the record is sent with: the context the service that
+    processes it continues. Where a span is made it is the span's own, as a
+    call sends its own; where none is, it is what the event kept. The span is
+    never the current one: nothing the publisher does around the sending is
+    made under it.
+    """
+
+    def __init__(self, span: trace.Span, kept: str | None = None) -> None:
+        self.span = span
+        self.headers = record_headers(
+            _context_of(span) if span.get_span_context().is_valid else kept
+        )
+
+    def sent(self) -> None:
+        """The broker acknowledged the record, and the span ends."""
+        self.span.end()
+
+    def failed(self, error: BaseException) -> None:
+        """The sending raised, and the span ends in error.
+
+        By the class of what raised and never its message, which names the
+        record's key.
+        """
+        self.span.set_attribute(ERROR_TYPE, type(error).__name__)
+        self.span.set_status(trace.StatusCode.ERROR)
+        self.span.end()
+
+
+@contextmanager
+def publishing(tracing: Tracing | None, trace_parent: str | None, topic: str) -> Iterator[APublish]:
+    """The publishing of one record: the span made of sending it, and the headers it goes with.
+
+    ``trace_parent`` is what the event kept when it was recorded — what
+    ``trace_parent_of_the_span_open`` said then. Where it names a span, the
+    sending is a span under it, ``publish`` and the topic, and ``headers`` is
+    that span's own context: the message's span of the service that processes
+    the record is its child, as the callee's request is under a call. Where
+    the event kept none, or one not as W3C writes it, no span is made and
+    ``headers`` is what was kept: the message is processed in a trace of its
+    own. Where no endpoint says where spans go, none is made either.
+
+    What is yielded is used as a call's is: the record is sent with
+    ``headers`` inside this block and nowhere else — the span is open from
+    before the record is sent until the broker acknowledged it or the sending
+    failed. An exception that goes on through is said by the span without
+    being told, and the publisher decides outside as it did before.
+
+    The span is never the current one: a statement or a line of the
+    publisher's around the sending is made where it was, under none.
+    """
+    made: APublish | None = None
+    if tracing is not None and tracing.tracer is not None and trace_parent:
+        try:
+            recorded_in = _PROPAGATOR.extract({TRACE_PARENT: trace_parent})
+            if trace.get_current_span(recorded_in).get_span_context().is_valid:
+                made = APublish(
+                    tracing.tracer.start_span(
+                        f"{PUBLISH} {topic}",
+                        context=recorded_in,
+                        kind=trace.SpanKind.PRODUCER,
+                        attributes={
+                            MESSAGING_SYSTEM: KAFKA,
+                            MESSAGING_DESTINATION: topic,
+                            MESSAGING_OPERATION: PUBLISH,
+                        },
+                        record_exception=False,
+                        set_status_on_exception=False,
+                    )
+                )
+        except Exception:  # noqa: BLE001 - telemetry must never break a publishing
+            # A span begun and then not made into a publishing's is dropped, as
+            # one never ended is.
+            tracing.failed()
+    if made is None:
+        yield APublish(trace.INVALID_SPAN, trace_parent)
+        return
+    try:
+        yield made
+    except Exception as error:
+        made.failed(error)
+        raise
+    made.sent()
 
 
 class Tracing:

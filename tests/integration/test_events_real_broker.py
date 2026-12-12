@@ -37,7 +37,14 @@ from tests.support.events import (
 )
 from tests.support.kafka import bootstrap_servers, broker_is_reachable, own_group, own_topic
 from tests.support.schema import read_row
-from tests.support.tracing import CLIENT, CONSUMER, Kept, assert_beside_the_standard, the_span
+from tests.support.tracing import (
+    CLIENT,
+    CONSUMER,
+    PRODUCER,
+    Kept,
+    assert_beside_the_standard,
+    the_span,
+)
 from tests.support.versions import opening_v2
 
 _WAIT_SECONDS = 30.0
@@ -225,6 +232,63 @@ class TestConsumingAccountEvents:
             # under it, in the trace the record came in, and named by its verb alone.
             assert {"INSERT", "SELECT"} <= {span["name"] for span in statements}
             assert len(kept.spans) == len(statements) + 1
+            assert {(span["trace_id"], span["parent_span_id"]) for span in statements} == {
+                (A_TRACE, message["span_id"])
+            }
+            assert_beside_the_standard(kept.spans)
+            assert _account_status(engine, ALICES_NUMBER) == "PENDING_ACTIVATION"
+
+    def test_a_record_is_published_and_processed_in_one_trace_through_the_broker(
+        self, kafka, session_factory, engine, settings
+    ) -> None:
+        """What the broker carries, end to end: sending a record is a span under the span its
+        event kept, the record carries that span's context, and the handling of it is under the
+        sending — one trace from the request that recorded the event on."""
+        with own_topic(kafka) as topic:
+            kept = Kept()
+            # An engine of this test's own, watched by its tracing: the suite's is
+            # shared by every test of the session.
+            watched = create_db_engine(settings)
+            kept.tracing.watch_database(watched)
+            in_the_trace = create_session_factory(watched)
+            opened = account_opened(uuid4(), ALICES_NUMBER, occurred_at=at(0))
+            try:
+                KafkaEventBroker(kafka, tracing=kept.tracing).publish(
+                    topic, opened["aggregate_id"], opened, trace_parent=A_TRACE_PARENT
+                )
+                ledger = AccountLifecycleHandler(lambda: SqlAlchemyUnitOfWork(in_the_trace))
+                done = threading.Event()
+
+                def handler(envelope: dict) -> None:
+                    ledger.handle(envelope)
+                    done.set()
+
+                _consume_until(
+                    kafka,
+                    topic,
+                    handler,
+                    done,
+                    own_group("ledger-it-published-in-a-trace"),
+                    in_the_trace,
+                    tracing=kept.tracing,
+                )
+            finally:
+                watched.dispose()
+
+            published = the_span(kept.spans, f"publish {topic}")
+            message = the_span(kept.spans, f"process {topic}")
+            statements = [span for span in kept.spans if span["kind"] == CLIENT]
+            assert (published["kind"], published["trace_id"], published["parent_span_id"]) == (
+                PRODUCER,
+                A_TRACE,
+                A_CALLERS_SPAN,
+            )
+            assert (message["trace_id"], message["parent_span_id"]) == (
+                A_TRACE,
+                published["span_id"],
+            )
+            # The publishing, the message's span and the handling's statements: nothing else.
+            assert len(kept.spans) == len(statements) + 2
             assert {(span["trace_id"], span["parent_span_id"]) for span in statements} == {
                 (A_TRACE, message["span_id"])
             }

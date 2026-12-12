@@ -6,8 +6,9 @@ made to an application the size of a test; the database is SQLite in a file
 of the test's.
 
 A context is read from the headers a request comes with, sent in the headers
-of a call, kept with an event and read from a record — in ``traceparent``
-alone, as W3C Trace Context writes it — and a call and a message are a span
+of a call, kept with an event, sent in the header of the record that carries
+it and read from that record — in ``traceparent`` alone, as W3C Trace Context
+writes it — and a call, the publishing of a record and a message are a span
 each, as the traces standard says.
 """
 
@@ -60,6 +61,7 @@ from app.infrastructure.tracing import (
     a_call,
     handling,
     operation_of,
+    publishing,
     record_headers,
     trace_parent_in,
     trace_parent_of_the_span_open,
@@ -72,6 +74,7 @@ from tests.support.tracing import (
     ERROR,
     INTERNAL,
     ON_THE_RESOURCE,
+    PRODUCER,
     SERVER,
     SERVICE,
     UNSET,
@@ -882,6 +885,155 @@ def test_a_header_a_record_came_with_and_holds_no_value_is_as_none() -> None:
     assert trace_parent_in([("x-kafka", None), ("traceparent", THE_CALLER.encode())]) == THE_CALLER
 
 
+# --- a record published ---
+
+
+def recorded_in(kept: Kept) -> str:
+    """What is kept with an event: the context of a request's span, open when it was recorded.
+
+    The publisher runs in a thread of the service's own, later, where no span
+    is open: what it is given is this.
+    """
+    with kept.tracing.tracer.start_as_current_span("a request"):
+        kept_with_the_event = trace_parent_of_the_span_open()
+    assert kept_with_the_event is not None
+    return kept_with_the_event
+
+
+def the_publishings(kept: Kept) -> list[dict[str, Any]]:
+    return [held for held in kept.spans if held["name"] == f"publish {THE_TOPIC}"]
+
+
+def test_a_record_is_published_in_the_trace_of_the_request_that_recorded_its_event() -> None:
+    kept = Kept()
+
+    with publishing(kept.tracing, recorded_in(kept), THE_TOPIC) as publish:
+        inside = span_open()
+        in_the_record = publish.headers
+
+    request = the_span(kept.spans, "a request")
+    published = the_publishings(kept)[0]
+    assert published["kind"] == PRODUCER
+    assert published["attributes"] == {
+        MESSAGING_SYSTEM: "kafka",
+        MESSAGING_DESTINATION: THE_TOPIC,
+        MESSAGING_OPERATION: "publish",
+    }
+    assert (published["trace_id"], published["parent_span_id"]) == (
+        request["trace_id"],
+        request["span_id"],
+    )
+    # The record carries the publishing's own context, and nothing else; and
+    # the span is never the current one.
+    assert [name for name, _ in in_the_record] == ["traceparent"]
+    version, trace_id, span_id, flags = in_the_record[0][1].decode().split("-")
+    assert (trace_id, span_id) == (published["trace_id"], published["span_id"])
+    assert inside is None
+    assert span_open() is None
+    assert_beside_the_standard(kept.spans)
+
+
+def test_the_message_is_processed_under_the_publishing_of_its_record() -> None:
+    """The trace is one from the request that recorded the event to the service that processed it."""
+    kept = Kept()
+    with publishing(kept.tracing, recorded_in(kept), THE_TOPIC) as publish:
+        in_the_record = publish.headers
+    with handling(kept.tracing, trace_parent_in(in_the_record), THE_TOPIC):
+        pass
+
+    request = the_span(kept.spans, "a request")
+    published = the_publishings(kept)[0]
+    message = the_span(kept.spans, f"process {THE_TOPIC}")
+    assert (message["trace_id"], message["parent_span_id"]) == (
+        published["trace_id"],
+        published["span_id"],
+    )
+    assert request["trace_id"] == message["trace_id"]
+
+
+def test_each_attempt_to_publish_a_record_is_a_span_of_its_own() -> None:
+    """A send that fails is tried again on a later cycle: each attempt is a span, as each is a count."""
+    kept = Kept()
+    kept_with_the_event = recorded_in(kept)
+    for _ in range(2):
+        with pytest.raises(Away):
+            with publishing(kept.tracing, kept_with_the_event, THE_TOPIC):
+                raise Away("the broker is away")
+    with publishing(kept.tracing, kept_with_the_event, THE_TOPIC):
+        pass
+
+    request = the_span(kept.spans, "a request")
+    attempts = the_publishings(kept)
+    assert len({held["span_id"] for held in attempts}) == 3
+    assert {(held["trace_id"], held["parent_span_id"]) for held in attempts} == {
+        (request["trace_id"], request["span_id"])
+    }
+    assert [held["status"] for held in attempts] == [ERROR, ERROR, UNSET]
+
+
+def test_a_publishing_that_raises_says_the_class_of_what_raised_and_the_exception_goes_on() -> None:
+    kept = Kept()
+    with pytest.raises(Away):
+        with publishing(kept.tracing, recorded_in(kept), THE_TOPIC):
+            raise Away(f"the record of the account {AN_ACCOUNT} was not taken")
+
+    (published,) = the_publishings(kept)
+    assert published["attributes"][ERROR_TYPE] == "Away"
+    assert (published["status"], published["description"], published["events"]) == (ERROR, None, 0)
+    assert AN_ACCOUNT not in json.dumps(kept.spans)
+    assert span_open() is None
+
+
+@pytest.mark.parametrize(
+    "kept_with_the_event",
+    [None, "", "junk", f"00-{'0' * 32}-{A_CALLERS_SPAN}-01"],
+    ids=["none", "empty", "not-as-w3c-writes-one", "a-trace-of-zero"],
+)
+def test_an_event_recorded_outside_every_span_is_published_with_no_span(
+    kept_with_the_event: str | None,
+) -> None:
+    """The record travels with what was kept, as before the publishing had a span: nothing that names one."""
+    kept = Kept()
+
+    with publishing(kept.tracing, kept_with_the_event, THE_TOPIC) as publish:
+        inside = span_open()
+
+    assert kept.spans == []
+    assert publish.headers == record_headers(kept_with_the_event)
+    assert inside is None
+
+
+def test_where_no_endpoint_is_configured_a_record_is_published_with_nothing_made() -> None:
+    untraced = Tracing(SERVICE, endpoint=None, version="1.0", environment="test")
+
+    for tracing in (untraced, None):
+        with publishing(tracing, THE_CALLER, THE_TOPIC) as publish:
+            assert span_open() is None
+        assert publish.headers == [("traceparent", THE_CALLER.encode())]
+
+
+def test_a_failure_of_the_tracing_itself_reaches_no_publishing(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    kept = Kept()
+
+    def broken(*_arguments: object) -> None:
+        raise RuntimeError("the tracing broke")
+
+    monkeypatch.setattr(the_tracing.trace, "set_span_in_context", broken)
+    with caplog.at_level(logging.ERROR, logger="app.infrastructure.tracing"):
+        with publishing(kept.tracing, THE_CALLER, THE_TOPIC) as publish:
+            inside = span_open()
+
+    # The record goes with what the event kept, as where no span is made; and
+    # the span that was begun is dropped, as one never ended is.
+    assert publish.headers == [("traceparent", THE_CALLER.encode())]
+    assert (inside, kept.spans) == (None, [])
+    assert [record.getMessage() for record in caplog.records] == [
+        "the tracing failed; its spans may be incomplete"
+    ]
+
+
 def test_every_attribute_is_opentelemetry_s_own_name() -> None:
     """No name is the service's invention: each is in the semantic conventions the SDK brings."""
     from opentelemetry.semconv._incubating.attributes import (
@@ -935,6 +1087,24 @@ def test_on_the_wire_a_message_is_a_consumer_s_span_under_the_context_its_record
         CONSUMER,
     )
     assert (message["trace_id"], message["parent_span_id"]) == (A_TRACE, A_CALLERS_SPAN)
+
+
+def test_on_the_wire_a_record_s_publishing_is_a_producer_s_span_under_the_context_its_event_kept() -> (
+    None
+):
+    with a_collector() as collector:
+        tracing = Tracing(SERVICE, endpoint=collector.url, version="1.2.3", environment="test")
+        with publishing(tracing, THE_CALLER, THE_TOPIC):
+            pass
+        tracing.stop()
+
+    (published,) = as_sent(collector)
+    assert (published["service"], published["name"], published["kind"]) == (
+        SERVICE,
+        f"publish {THE_TOPIC}",
+        PRODUCER,
+    )
+    assert (published["trace_id"], published["parent_span_id"]) == (A_TRACE, A_CALLERS_SPAN)
 
 
 # --- keeping to the standard ---

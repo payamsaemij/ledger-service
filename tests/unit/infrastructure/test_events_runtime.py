@@ -125,6 +125,8 @@ def test_the_runtime_consumes_account_events_in_the_service_own_group(monkeypatc
     assert isinstance(consumer.kwargs["handler"].__self__, AccountLifecycleHandler)
     assert consumer.kwargs["tracing"] is None  # none was given: no span is made of a delivery
     assert consumer.kwargs["instrumentation"] is None  # and nothing is told of a send or a delivery
+    assert built["broker"].kwargs["tracing"] is None  # none was given: no span is made of a publish
+    assert built["broker"].kwargs["instrumentation"] is None
 
 
 def test_the_consumer_keeps_what_it_gives_up_on_and_retries_as_the_settings_say(monkeypatch) -> None:
@@ -137,8 +139,9 @@ def test_the_consumer_keeps_what_it_gives_up_on_and_retries_as_the_settings_say(
     assert (consumer.kwargs["max_attempts"], consumer.kwargs["retry_backoff_seconds"]) == (6, 1.0)
 
 
-def test_the_consumer_is_given_the_application_s_tracing(monkeypatch) -> None:
-    """Each message it delivers is a span of it, in the trace the record came in."""
+def test_the_broker_and_the_consumer_are_given_the_application_s_tracing(monkeypatch) -> None:
+    """Each event the broker publishes is a span under the span that was open when the event was
+    recorded, and each message the consumer delivers is one in the trace the record came in."""
     tracing = Kept().tracing
     _, built = _installed(monkeypatch)
 
@@ -147,6 +150,7 @@ def test_the_consumer_is_given_the_application_s_tracing(monkeypatch) -> None:
 
     asyncio.run(scenario())
 
+    assert built["broker"].kwargs["tracing"] is tracing
     assert built["consumer"].kwargs["tracing"] is tracing
 
 
